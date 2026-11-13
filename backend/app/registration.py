@@ -165,8 +165,8 @@ def build_candidates(work: Path, transform, media, detections, dense_path: Path 
     if not sparse: raise RuntimeError('The reconstruction has no sparse camera model')
     M = np.asarray(transform, dtype=float)
     if M.shape != (4, 4): raise RuntimeError('The reconstruction has no valid viewer coordinate transform')
-    photos = sorted([m for m in media if m.parent_media_id is None and m.content_type.startswith('image/')], key=lambda m:(m.filename.lower(),m.id))
-    photo_names = {m.id:f'photos/{i:05d}{Path(m.storage_key).suffix.lower()}' for i,m in enumerate(photos)}
+    photo_names = reconstruct.image_names(media)  # photos and video frames (a point cloud model places both)
+    photos = sorted([m for m in media if m.id in photo_names], key=lambda m:(m.parent_media_id is not None,m.filename.lower(),m.id))
     by_media = defaultdict(list)
     for d in detections:
         if d.media_id in photo_names and (metadata_cameras or d.media_id in reviewed_media or (d.confidence or 0) >= rule_for(d.class_name)['confidence']): by_media[d.media_id].append(d)

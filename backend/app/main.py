@@ -664,16 +664,20 @@ def delete_pointcloud(file_id:int,db:Session=Depends(get_db)):
 @app.post('/api/v1/inspections/{inspection_id}/pointcloud-model',status_code=202)
 def build_pointcloud_model(inspection_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
     """3D model from the uploaded point cloud(s): no photogrammetry (COLMAP is not used). The photos' camera positions and
-    directions are read from their drone metadata, so the 3D equipment boxes work as usual."""
+    directions are read from their drone metadata, so the 3D equipment boxes work as usual. Videos take part through
+    their extracted frames (made by AI detection): position and gimbal angles from the video's telemetry, the lens
+    measured on the cloud."""
     if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
     files=db.scalars(select(PointCloudFile).where(PointCloudFile.inspection_id==inspection_id)).all()
     if not any('.'+f.file_format in pointcloud_mod.CLOUD_EXT for f in files):raise HTTPException(409,'Upload a point cloud (.las, .laz, .ply, .xyz ...) first')
     if colmap_state()=='worker_offline':raise HTTPException(503,'The GPU worker is offline: start backend/run-worker.ps1 on the GPU machine')
     items=db.scalars(select(Media).where(Media.inspection_id==inspection_id,Media.parent_media_id.is_(None))).all()
-    photos=[m for m in items if m.content_type.startswith('image/')]
-    # every photo: their poses are read from metadata (no COLMAP image limit) and each one adds votes for the 3D boxes
-    job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in photos],
-            detail=f'Queued 3D model from point cloud · {sum(1 for f in files if "."+f.file_format in pointcloud_mod.CLOUD_EXT)} cloud file(s), {len(photos)} photo(s)')
+    photos=[m for m in items if m.content_type.startswith('image/')];videos=[m for m in items if m.content_type.startswith('video/')]
+    nframes=db.scalar(select(func.count()).select_from(Media).where(Media.parent_media_id.in_([v.id for v in videos])))if videos else 0
+    # every photo and video frame: their poses are read from metadata (no COLMAP image limit) and each one adds votes for the 3D boxes
+    job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in photos+videos],
+            detail=f'Queued 3D model from point cloud · {sum(1 for f in files if "."+f.file_format in pointcloud_mod.CLOUD_EXT)} cloud file(s), {len(photos)} photo(s)'
+                   +(f', {nframes} frame(s) of {len(videos)} video(s)' if nframes else f' ({len(videos)} video(s) without frames yet: run AI detection on them first)' if videos else ''))
     db.add(job);db.flush();m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=True,status='queued',quality={'source':'pointcloud'});db.add(m3);db.commit()
     gpu.start(background,'run_pointcloud_model',job_id=job.id,model_id=m3.id);return to_dict(job)|{'model_id':m3.id}
 def _pc_prepare(db,job_id,model_id):
@@ -681,7 +685,11 @@ def _pc_prepare(db,job_id,model_id):
     files=db.scalars(select(PointCloudFile).where(PointCloudFile.inspection_id==job.inspection_id).order_by(PointCloudFile.id)).all()
     items=db.scalars(select(Media).where(Media.id.in_(job.media_ids or []))).all()
     photos=sorted([m for m in items if m.content_type.startswith('image/') and m.parent_media_id is None],key=lambda m:(m.filename.lower(),m.id))
-    return {'work':f'{job.inspection_id}_{job.id}','clouds':[f.storage_key for f in files],'photos':[m.storage_key for m in photos],'photo_ids':[m.id for m in photos]}
+    videos={m.id:m for m in items if m.content_type.startswith('video/')}
+    frames=db.scalars(select(Media).where(Media.parent_media_id.in_(list(videos))).order_by(Media.parent_media_id,Media.frame_index)).all() if videos else []
+    return {'work':f'{job.inspection_id}_{job.id}','clouds':[f.storage_key for f in files],'photos':[m.storage_key for m in photos],'photo_ids':[m.id for m in photos],
+            'frames':[{'id':f.id,'key':f.storage_key,'t':f.frame_time,'video':f.parent_media_id,'video_key':videos[f.parent_media_id].storage_key,
+                       'video_name':videos[f.parent_media_id].filename} for f in frames]}
 def _pc_apply(db,r,job_id,model_id):
     job,m3=db.get(Job,job_id),db.get(Model3D,model_id)
     m3.quality=r;m3.status='completed';m3.url=f'/recon/{job.inspection_id}_{job.id}/'+r['files']['web_points']
@@ -1183,12 +1191,13 @@ def _photo_model(db,model_id):
     m=db.get(Model3D,model_id)
     if not m or m.status!='completed' or m.job_id is None:raise HTTPException(404,'Completed 3D model not found')
     q=m.quality or {};job=db.get(Job,m.job_id);built=set(job.media_ids or []) if job else set()
-    items=db.scalars(select(Media).where(Media.inspection_id==m.inspection_id,Media.parent_media_id.is_(None))).all()
-    photos=sorted([x for x in items if x.content_type.startswith('image/') and (not built or x.id in built)],key=lambda x:(x.filename.lower(),x.id))  # the build's naming order
+    items=db.scalars(select(Media).where(Media.inspection_id==m.inspection_id)).all()  # photos, and frames of the build's videos (point cloud models place both)
+    photos=sorted([x for x in items if x.content_type.startswith('image/') and (not built or (x.parent_media_id or x.id) in built) and (x.parent_media_id is None or q.get('source')=='pointcloud')],
+                  key=lambda x:(x.parent_media_id is not None,x.filename.lower(),x.id))
     work=reconstruct.RECON_DIR/(q.get('source_model_dir') or f'{m.inspection_id}_{m.job_id}')
     dense=reconstruct.RECON_DIR/f'{m.inspection_id}_{m.job_id}'/((q.get('files') or {}).get('dense_ply') or 'dense/fused.ply')
     from types import SimpleNamespace
-    photos=[SimpleNamespace(id=x.id,filename=x.filename,storage_key=x.storage_key) for x in photos];q=dict(q)
+    photos=[SimpleNamespace(id=x.id,filename=x.filename,storage_key=x.storage_key,parent_media_id=x.parent_media_id,content_type=x.content_type) for x in photos];q=dict(q)
     m=SimpleNamespace(id=m.id,inspection_id=m.inspection_id);db.close()  # the connection goes back to the pool before the slow part
     try:
         if model_id not in photoview._models:

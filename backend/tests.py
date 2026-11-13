@@ -1264,6 +1264,100 @@ def test_pointcloud_model_uses_photo_metadata_not_colmap(monkeypatch, tmp_path):
     finally:
         import shutil; shutil.rmtree(root, ignore_errors=True)
 
+def test_pointcloud_model_places_video_frames(monkeypatch, tmp_path):
+    """Photos + video frames + LAS: the frames are placed from their telemetry XMP (height from above take-off, as plain
+    GPS heights are metres off), get a camera model of their own, and a video filmed elsewhere is left out. (These
+    photos are metadata only, so the video lens cannot be matched against them: it stays the assumed one.)"""
+    np = pytest.importorskip('numpy'); pytest.importorskip('laspy'); pytest.importorskip('scipy'); cv2 = pytest.importorskip('cv2')
+    import json
+    from pyproj import CRS, Transformer
+    from app import tasks, reconstruct, photo_pose as pp, video_meta
+    monkeypatch.setattr(reconstruct, 'RECON_DIR', tmp_path / 'recon')
+    crs = CRS.from_epsg(32630); lat0, lon0 = 53.5, -3.0
+    E0, N0 = Transformer.from_crs('EPSG:4326', crs, always_xy=True).transform(lon0, lat0)
+    rng = np.random.default_rng(1); ground = np.c_[rng.uniform(-40, 40, (20000, 2)), np.zeros(20000)]
+    a = rng.uniform(0, 2 * np.pi, 30000); tower = np.c_[1.5 * np.cos(a), 1.5 * np.sin(a), rng.uniform(0, 30, 30000)]
+    root = tasks.ROOT / 'test_video_pose'; (root / 'photos').mkdir(parents=True, exist_ok=True); (root / 'frames').mkdir(exist_ok=True)
+    to_ll = Transformer.from_crs(crs, 'EPSG:4326', always_xy=True)
+    def orbit(n, dist, start=0.0):
+        for ang in np.linspace(start, start + 2 * np.pi, n, endpoint=False):
+            lon, lat = to_ll.transform(E0 + dist * np.cos(ang), N0 + dist * np.sin(ang)); yield lat, lon, float(np.degrees(np.arctan2(-np.cos(ang), -np.sin(ang))))
+    try:
+        _write_las(root / 'site.las', np.r_[ground, tower] + [E0, N0, 0], crs=crs)
+        photos = []
+        for i, (lat, lon, yaw) in enumerate(orbit(12, 20)):
+            p = root / 'photos' / f'DJI_{i:04d}.JPG'; p.write_bytes(_dji_head(lat, lon, 520.0, 20.0, yaw, -20.0)); photos.append(p.relative_to(tasks.ROOT).as_posix())
+        frames, W, H, f35 = [], 1920, 1080, 50.0
+        for i, (lat, lon, yaw) in enumerate(orbit(8, 25, .2)):  # the video: 50 mm lens, GPS height 90 m off, 12 m above take-off
+            s = {'t': i * 2.0, 'lat': lat, 'lon': lon, 'abs_alt': 610.0, 'rel_alt': 12.0, 'gimbal_pitch': -2.0, 'gimbal_yaw': yaw, 'gimbal_roll': None, 'drone_yaw': yaw}
+            m = {**pp.read(video_meta.with_xmp(cv2.imencode('.jpg', np.zeros((H, W, 3), np.uint8))[1].tobytes(), video_meta.xmp(s)))}
+            fx = pp.video_focal(f35, W); m.update(fx=fx, fy=fx, alt=12.0)
+            (cam,), _ = pp.poses([m], crs, np.zeros(3))
+            img = rng.integers(60, 90, (H, W), np.uint8)  # textured background, the mast bright
+            uv, z = pp.project(cam, np.r_[tower + [E0, N0, 0]][::3]); ok = (z > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
+            mask = np.zeros((H, W), np.uint8); mask[uv[ok, 1].astype(int), uv[ok, 0].astype(int)] = 255
+            img[cv2.morphologyEx(cv2.dilate(mask, np.ones((5, 5), np.uint8)), cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8)) > 0] = 220
+            p = root / 'frames' / f'{i:06d}.jpg'
+            p.write_bytes(video_meta.with_xmp(cv2.imencode('.jpg', cv2.cvtColor(img, cv2.COLOR_GRAY2BGR))[1].tobytes(), video_meta.xmp(s)))
+            frames.append({'id': 100 + i, 'key': p.relative_to(tasks.ROOT).as_posix(), 't': s['t'], 'video': 7, 'video_key': 'v.mp4', 'video_name': 'DJI_0007.MP4'})
+        away = {**s, 'lat': lat + .2}; p = root / 'frames' / 'away.jpg'  # another video, filmed 20 km away
+        p.write_bytes(video_meta.with_xmp(cv2.imencode('.jpg', np.zeros((H, W, 3), np.uint8))[1].tobytes(), video_meta.xmp(away)))
+        frames += [{'id': 200 + k, 'key': p.relative_to(tasks.ROOT).as_posix(), 't': 0.0, 'video': 8, 'video_key': 'w.mp4', 'video_name': 'DJI_0008.MP4'} for k in range(3)]
+        r = tasks.pointcloud_model({'work': 'video_test', 'clouds': [(root / 'site.las').relative_to(tasks.ROOT).as_posix()], 'photos': photos,
+                                    'photo_ids': list(range(1, 13)), 'frames': frames}, lambda *a: None)
+        cams, videos = r['pointcloud']['cameras'], {v['video']: v for v in r['pointcloud']['videos']}
+        assert r['registered_images'] == 20 and r['images_total'] == 23 and cams['photos'] == 12 and cams['video_frames'] == 8, r
+        assert 'km from the structures' in videos['DJI_0008.MP4']['note'] and 'note' not in videos['DJI_0007.MP4']
+        assert videos['DJI_0007.MP4']['lens'] == {'focal_35mm': pp.VIDEO_FOCAL_35MM, 'measured': False, 'frames_matched': 0, 'matches': 0}
+        names = [c['name'] for c in json.loads((reconstruct.RECON_DIR / 'video_test' / 'web' / 'cameras.json').read_text())]
+        assert names[:12] == [f'photos/{i:05d}.jpg' for i in range(12)] and names[12:] == [f'frames/{100 + i}.jpg' for i in range(8)]
+        model = reconstruct.RECON_DIR / 'video_test' / 'sparse' / '0'
+        assert len((model / 'cameras.txt').read_text().splitlines()) == 2  # the photos' lens and the video's
+        imgs = [l.split() for l in (model / 'images.txt').read_text().splitlines() if l.strip()]
+        centre = {l[9]: -np.array(pp_q(*map(float, l[1:5]))).T @ np.array(list(map(float, l[5:8]))) for l in imgs}
+        ground = np.median([c[2] - 20.0 for n, c in centre.items() if n.startswith('photos/')])  # the photos are 20 m above take-off (local heights)
+        assert all(abs(c[2] - ground - 12.0) < .5 for n, c in centre.items() if n.startswith('frames/'))  # 12 m above take-off, not the GPS height
+    finally:
+        import shutil; shutil.rmtree(root, ignore_errors=True)
+
+def test_video_lens_measured_against_photos(monkeypatch):
+    """The video lens is the focal length with which the frames' matched 3D points fit the most, with each frame's
+    solved camera near its GPS position; a common GPS offset is taken over for all the video's frames."""
+    np = pytest.importorskip('numpy'); cv2 = pytest.importorskip('cv2')
+    from app import photo_pose as pp
+    rng = np.random.default_rng(4); W, H, k = 1920, 1080, 1600 / 1920; f35 = 42.0; offset = np.array([2.0, -1.5, .5])
+    def look(C, T):
+        f = T - C; f /= np.linalg.norm(f); r = np.cross(f, [0, 0, 1.0]); r /= np.linalg.norm(r); return np.vstack([r, np.cross(f, r), f])
+    frames, truth, centres = [], {}, []
+    for i, a in enumerate(np.linspace(0, 1.5, 8)):
+        C = np.array([30 * np.cos(a), 30 * np.sin(a), 15.0]); R = look(C, np.array([0, 0, 12.0])); centres.append(C)
+        frames.append({'R': R, 'C': C - offset, 'meta': {'w': W, 'h': H, 'fx': 1.0, 'fy': 1.0, 'cx': W / 2, 'cy': H / 2, 'k': [0, 0, 0, 0]}})  # GPS 2.6 m off
+        X = np.c_[rng.uniform(-3, 3, 400), rng.uniform(-3, 3, 400), rng.uniform(0, 30, 400)]  # points on and around a mast
+        fx = pp.video_focal(f35, W) * k; Xc = (X - C) @ R.T; uv = Xc[:, :2] / Xc[:, 2:] * fx + [W * k / 2, H * k / 2]
+        inside = (uv[:, 0] > 0) & (uv[:, 0] < W * k) & (uv[:, 1] > 0) & (uv[:, 1] < H * k)
+        bad = rng.random(len(X)) < .3; uv[bad] = rng.uniform(0, W * k, (bad.sum(), 2))  # wrong matches
+        truth[i] = (uv[inside] + rng.normal(0, .7, (inside.sum(), 2)), X[inside])
+    shown = []
+    monkeypatch.setattr(pp, '_grey', lambda b, width=pp.MATCH_WIDTH: (np.zeros((round(H * k), round(W * k)), np.uint8), k))
+    def fake_matches(fimg, photo, pimg, P, sift):
+        i = shown[-1]; return truth[i]
+    def frame_jpeg(i): shown.append(i); return b'jpg'
+    monkeypatch.setattr(pp, '_matches_3d', fake_matches)
+    photo = {'R': np.eye(3), 'C': np.zeros(3), 'meta': {}}
+    photos = [{**photo, 'R': f['R'], 'C': f['C'] + [0, 0, 1]} for f in frames]  # a photo near each frame, looking the same way
+    out = pp.measure_lens(frames, photos, np.zeros((10, 3)), frame_jpeg, lambda j: b'jpg')
+    assert out['measured'] and abs(out['focal_35mm'] - f35) / f35 < .02 and out['frames_matched'] == 8, out
+    assert np.allclose(out['gps_offset_m'], offset, atol=.3) and all(np.linalg.norm(f['C'] - C) < .3 for f, C in zip(frames, centres))  # moved onto the true positions
+    assert frames[0]['meta']['lens'] == 'measured' and abs(frames[0]['meta']['fx'] - pp.video_focal(out['focal_35mm'], W)) < 1e-6
+    out = pp.measure_lens([{**f, 'meta': dict(f['meta'])} for f in frames], [], None, frame_jpeg, lambda j: None)  # no photos: the assumed lens
+    assert out == {'focal_35mm': pp.VIDEO_FOCAL_35MM, 'measured': False, 'frames_matched': 0, 'matches': 0}
+
+def pp_q(qw, qx, qy, qz):
+    """Rotation matrix of a COLMAP quaternion."""
+    return [[1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+            [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+            [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)]]
+
 def test_remote_file_reads_ranges_across_blocks(monkeypatch, tmp_path):
     """Large files are read from the bucket by range (no local copy): seeks and reads across block boundaries."""
     from app import storage
@@ -1420,7 +1514,7 @@ def test_photo_view_measures_through_the_photo(tmp_path):
     meta = {'w': 2000, 'h': 1500, 'fx': 1500.0, 'fy': 1500.0, 'cx': 1000.0, 'cy': 750.0, 'k': [0, 0, 0, 0]}
     photo_pose.write_text_model(work / 'sparse' / '0', [{'R': R, 'C': C, 'meta': meta}], ['photos/00000.jpg'])
     M = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1.0]])  # z up -> viewer y up, metres
-    pm = photoview.load(991, work, work / 'dense' / 'fused.ply', {'transform': M.tolist(), 'scale': {'m_per_unit': 1.0}}, [NS(id=5, filename='a.jpg', storage_key='a.jpg')])
+    pm = photoview.load(991, work, work / 'dense' / 'fused.ply', {'transform': M.tolist(), 'scale': {'m_per_unit': 1.0}}, [NS(id=5, filename='a.jpg', storage_key='a.jpg', parent_media_id=None, content_type='image/jpeg')])
     assert [c['media_id'] for c in photoview.cameras(pm)] == [5]
     def pixel(X): Xc = R @ (np.asarray(X, float) - C); return [1000 + 1500 * Xc[0] / Xc[2], 750 + 1500 * Xc[1] / Xc[2]]
     top, base, sky = photoview.locate(991, pm, 5, [pixel([0, 0, 11]), [pixel([0, 0, 1])[0] + 15, pixel([0, 0, 1])[1]], [1000, 5]])

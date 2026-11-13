@@ -11,7 +11,8 @@ import {API,request,Inspection,Job,Media,RegistrationCandidate,getAuthToken} fro
 type ReconInfo={status:string;colmap:string|null;colmap_path_env:string|null;video_stride:number;max_images:number;dense_max_size:number};
 export type Model3D={id:number;inspection_id:number;job_id:number;status:string;dense:boolean;created_at:string|null;urls:Record<string,string>;
  quality:{registered_images?:number;images_total?:number;sparse_points?:number;dense_points?:number;mesh_faces?:number;mean_reprojection_error_px?:number|null;mean_track_length?:number|null;models_found?:number;seconds?:number;error?:string;source_model?:number;scale?:ModelScale|null;
-  source?:'pointcloud'|string;pointcloud?:{files:string[];points_total:number;points_used:number;crs:string|null;units:string;cropped_to_flight:boolean;alignment?:{gps_residual_m:number;vertical_shift_m:number;icp_rms_m:number|null;inliers_pct:number}};boxes_available?:boolean;boxes_note?:string;warning?:string;
+  source?:'pointcloud'|string;pointcloud?:{files:string[];points_total:number;points_used:number;crs:string|null;units:string;cropped_to_flight:boolean;alignment?:{gps_residual_m:number;vertical_shift_m:number;icp_rms_m:number|null;inliers_pct:number};
+   videos?:{video:string;frames:number;frames_placed?:number;note?:string;lens?:{focal_35mm:number;measured:boolean;gps_offset_m?:number[]}}[]};boxes_available?:boolean;boxes_note?:string;warning?:string;
   view?:{position:[number,number,number];target:[number,number,number]}}};  // point cloud models: start from the side with the clearest view of the structure
 type TreesMode='shown'|'faint'|'hidden';
 const TREES:[TreesMode,string][]=[['shown','Shown'],['faint','See-through'],['hidden','Hidden']];
@@ -330,6 +331,8 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
      <div className="info"><small>Coordinate system</small><b title={q.pointcloud.crs||''}>{q.pointcloud.crs?q.pointcloud.crs.slice(0,34):'none'}</b></div>
      {q.pointcloud.alignment&&<><div className="info"><small>Photos to cloud fit (ICP)</small><b>{q.pointcloud.alignment.icp_rms_m!=null?`${(q.pointcloud.alignment.icp_rms_m*100).toFixed(1)} cm`:'—'} · {q.pointcloud.alignment.inliers_pct}% on surface</b></div>
       <div className="info"><small>Height datum shift</small><b>{q.pointcloud.alignment.vertical_shift_m.toFixed(2)} m</b></div></>}
+     {q.pointcloud.videos?.map(v=><div key={v.video} className="info"><small title={v.video}><Film size={12}/> {v.video.length>26?v.video.slice(0,24)+'…':v.video}</small>
+      <b title={v.lens?.gps_offset_m?`GPS corrected by ${Math.hypot(...v.lens.gps_offset_m).toFixed(1)} m`:''}>{v.note?v.note:`${v.frames_placed??0}/${v.frames} frames · ${v.lens?`${v.lens.focal_35mm} mm lens ${v.lens.measured?'(measured)':'(assumed)'}`:''}`}</b></div>)}
      {q.warning&&<div className="notice"><AlertTriangle size={16}/>{q.warning}</div>}
      {q.boxes_note&&<div className="notice"><AlertTriangle size={16}/>{q.boxes_note}</div>}</>}
     {!model.dense&&<div className="recon-densify"><button className="btn primary" disabled={!ready||!!active} onClick={()=>densify(model)} title="Reuses this model's camera positions, so it skips feature matching"><Layers size={14}/>Make dense model from this</button>

@@ -182,6 +182,42 @@ def even_sample(idx, P, n, rng, cell=1.0):
     rank = np.empty(len(idx), np.int64); rank[order] = np.arange(len(idx)) - start[key[order]]
     return idx[rank < lo]
 
+FAR_FROM_SITE_M = 500.0   # a video whose frames are this far from every structure the photos show was filmed elsewhere
+VIDEO_ON_CLOUD_PCT = 30.0  # ... or when fewer of its frames than this look at the point cloud
+
+def _frame_metas(frames, progress):
+    """Pose and starting lens of each video frame (photo_pose.read of its XMP), and a note per video without any.
+    Frames extracted before the videos' telemetry was read carry no position: theirs comes from the video itself
+    (downloaded once, read with ExifTool, removed again in bucket mode)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from . import photo_pose as pp, video_meta
+    with ThreadPoolExecutor(16, thread_name_prefix='meta') as pool:
+        heads = list(pool.map(lambda f: storage.read_head(ROOT / f['key'], pp.HEAD_BYTES), frames))
+    metas = [pp.read(h) if h else None for h in heads]; notes = {}
+    for vid in dict.fromkeys(f['video'] for f, m, h in zip(frames, metas, heads) if m is None and h):
+        idx = [i for i, f in enumerate(frames) if f['video'] == vid and metas[i] is None and heads[i]]
+        path = ROOT / frames[idx[0]]['video_key']; had = path.is_file()
+        progress('reading_photos', 3, f"Reading drone positions from {frames[idx[0]]['video_name']}")
+        if not had: need_disk((storage.head(path) or (None, 0))[1], f'to read the drone positions in {path.name}')
+        try: tele = video_meta.read(storage.fetch(path))
+        finally:
+            if not had and storage.bucket_only(): path.unlink(missing_ok=True)
+        for i in idx:
+            s = video_meta.at(tele, frames[i]['t']) if frames[i].get('t') is not None else None
+            if s: metas[i] = pp.read(video_meta.with_xmp(heads[i], video_meta.xmp(s)))
+        if not tele: notes[vid] = 'no drone positions in the video' + ('' if video_meta.status() == 'ready' else ' (ExifTool not found on the GPU machine)')
+    return metas, notes
+
+def _frame_copy(key, width=960):
+    """A frame scaled down to `width` px (JPEG bytes) for fitting it to the cloud; None if unreadable."""
+    import cv2, numpy as np
+    try:
+        img = cv2.imdecode(np.frombuffer(storage.read_bytes(ROOT / key), np.uint8), cv2.IMREAD_COLOR)
+        if img is None: return None
+        if img.shape[1] > width: img = cv2.resize(img, (width, round(img.shape[0] * width / img.shape[1])), interpolation=cv2.INTER_AREA)
+        return cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    except Exception: return None
+
 def _pointcloud_model(payload, progress, work):
     import json, time
     import numpy as np
@@ -190,19 +226,32 @@ def _pointcloud_model(payload, progress, work):
     work.mkdir(parents=True, exist_ok=True); log = work / 'colmap.log'; t0 = time.time(); sources, temp = [], []
     try:
         need_disk(1024 ** 3, 'for the 3D model files')
-        photos = payload['photos']
-        progress('reading_photos', 2, f'Reading camera positions from {len(photos)} photo(s)')
+        photos, frames = payload['photos'], payload.get('frames') or []
+        progress('reading_photos', 2, f'Reading camera positions from {len(photos)} photo(s)' + (f' and {len(frames)} video frame(s)' if frames else ''))
         with ThreadPoolExecutor(16, thread_name_prefix='meta') as pool:
             metas = list(pool.map(lambda k: pp.read(storage.read_head(ROOT / k, pp.HEAD_BYTES)), photos))
-        names = [f'photos/{i:05d}{Path(k).suffix.lower()}' for i, k in enumerate(photos)]  # the 3D-box step names photos the same way
-        posed = [(n, m) for n, m in zip(names, metas) if m]
+        fmetas, vnotes = _frame_metas(frames, progress) if frames else ([], {})
+        # names as the 3D-box step gives them (reconstruct.image_names): photos/00000.jpg ..., frames/<media id>.jpg
+        ids = payload.get('photo_ids') or []; ids = ids if len(ids) == len(photos) else [None] * len(photos)
+        shots = [{'name': f'photos/{i:05d}{Path(k).suffix.lower()}', 'meta': m, 'media_id': mid, 'key': k, 'video': None}
+                 for i, (k, m, mid) in enumerate(zip(photos, metas, ids)) if m]
+        shots += [{'name': f"frames/{f['id']}.jpg", 'meta': m, 'media_id': f['id'], 'key': f['key'], 'video': f['video']} for f, m in zip(frames, fmetas) if m]
+        videos = {f['video']: {'video': f['video_name'], 'frames': sum(g['video'] == f['video'] for g in frames)} for f in frames}
+        for v, note in vnotes.items(): videos[v]['note'] = note
         sources, temp = _cloud_sources(payload['clouds'])
         crs = pc.peek_crs(sources)
-        use_photos = len(posed) >= 3 and crs is not None
+        use_photos = len(shots) >= 3 and crs is not None
         cams, roi, pinfo, r = [], None, {}, 0.0
         if use_photos:
-            cams, pinfo = pp.poses([m for _, m in posed], crs, np.zeros(3))
-            targets = pp.targets(cams)  # a site may have several masts, each flown around: every one keeps its full detail
+            cams, pinfo = pp.poses([x['meta'] for x in shots], crs, np.zeros(3))
+            for c, x in zip(cams, shots): c.update({k: x[k] for k in ('name', 'media_id', 'key', 'video')})
+            base = [c for c in cams if c['video'] is None]; base = base if len(base) >= 3 else cams  # the photos place the structures; frames when there are none
+            targets = pp.targets(base)  # a site may have several masts, each flown around: every one keeps its full detail
+            if base is not cams:  # a video filmed at another site (uploaded to the wrong inspection) is left out
+                for v in {c['video'] for c in cams} - {None}:
+                    far = float(np.median([min(np.linalg.norm(c['C'][:2] - t['T'][:2]) for t in targets) for c in cams if c['video'] == v]))
+                    if far > FAR_FROM_SITE_M: videos[v]['note'] = f'filmed {far / 1000:.1f} km from the structures in the photos: left out'
+                cams = [c for c in cams if c['video'] is None or 'note' not in videos[c['video']]]
             pinfo['structures'] = [{'x': round(float(t['T'][0]), 2), 'y': round(float(t['T'][1]), 2), 'photos': t['photos']} for t in targets]
             T = np.mean([t['T'] for t in targets], 0); C = np.array([c['C'] for c in cams])
             r = float(np.percentile(np.linalg.norm(C[:, :2] - T[:2], axis=1), 95)) + pc.ROI_MARGIN_M / 4  # the structures and their surroundings
@@ -222,42 +271,62 @@ def _pointcloud_model(payload, progress, work):
             T = T - origin; near = np.linalg.norm(L[:, :2] - T[:2], axis=1) <= max(r - pc.ROI_MARGIN_M / 4, 10)
             M, s = pc.viewer_transform(L[near] if near.sum() > 1000 else L)  # framed on the structure the photos look at
             Z = L[np.linalg.norm(L[:, :2] - T[:2], axis=1) <= 30, 2]; ground = float(np.percentile(Z, 1)) if len(Z) else None
-            rel = [c['C'][2] - m['rel_alt'] for c, (_, m) in zip(cams, posed) if m.get('rel_alt') is not None]
+            rel = [c['C'][2] - c['meta']['rel_alt'] for c in cams if c['video'] is None and c['meta'].get('rel_alt') is not None]
             takeoff = float(np.median(rel)) - ground if rel and ground is not None else None  # take-off spot vs ground at the structure
             if takeoff is not None and (not pp.has_vertical(crs) or abs(takeoff) > 15):  # unknown or wrong height system
-                for c in cams: c['C'][2] -= takeoff
+                for c in cams:
+                    if c['video'] is None: c['C'][2] -= takeoff
                 pinfo['height_corrected_m'] = round(-takeoff, 2); takeoff = 0.0
+            for c in cams:  # video frames: plain GPS heights are metres off; height above the take-off spot (the photos' one, else the ground) is not
+                if c['video'] is not None and c['meta'].get('rel_alt') is not None and ground is not None: c['C'][2] = ground + (takeoff or 0.0) + c['meta']['rel_alt']
+            for v in {c['video'] for c in cams} - {None}:  # ... and a video whose frames do not look at the cloud shows another place
+                on = pp.check([c for c in cams if c['video'] == v], L)
+                if on < VIDEO_ON_CLOUD_PCT: videos[v]['note'] = f'only {on:.0f}% of its frames look at the point cloud: left out'
+            cams = [c for c in cams if c['video'] is None or 'note' not in videos[c['video']]]
             # the photos' directions against the masts in the cloud (positions are RTK; gimbal / compass angles are off ~1-2 deg)
             S, sinfo = pc.split_structure(L, cloud['colors'], F, [t['T'][:2] - origin[:2] for t in targets], FOCUS_RADIUS_M); info['structure'] = sinfo
-            ids = payload.get('photo_ids') or []
-            if len(ids) == len(photos):
-                pid = [i for i, m in zip(ids, metas) if m]
-                def small_copy(i):
-                    for k in (f'.thumbs/{pid[i]}_480.jpg', None):
-                        try:
-                            if k: return storage.read_bytes(ROOT / k)
-                        except Exception: continue
-                    return None
-                progress('cameras', 85, 'Correcting photo directions against the point cloud')
-                pinfo['directions'] = pp.refine_directions(cams, L[S], small_copy, lambda msg: progress('cameras', 85, msg))
-            pp.write_text_model(work / 'sparse' / '0', cams, [n for n, _ in posed])
+            copies = {}
+            def small_copy(c):  # photos: their 480 px preview; frames: the frame scaled down
+                if c['key'] not in copies:
+                    if c['video'] is not None: copies[c['key']] = _frame_copy(c['key'])
+                    else:
+                        try: copies[c['key']] = storage.read_bytes(ROOT / f".thumbs/{c['media_id']}_480.jpg") if c['media_id'] is not None else None
+                        except Exception: copies[c['key']] = None
+                return copies[c['key']]
+            pcams = [c for c in cams if c['video'] is None]
+            if any(c['media_id'] is not None for c in pcams):
+                progress('cameras', 83, 'Correcting photo directions against the point cloud')
+                pinfo['directions'] = pp.refine_directions(pcams, L[S], lambda i: small_copy(pcams[i]), lambda msg: progress('cameras', 83, msg))
+            for v in sorted({c['video'] for c in cams} - {None}):  # a video records no lens: measured by matching its frames to the photos
+                vc = [c for c in cams if c['video'] == v]
+                progress('cameras', 85, f"Measuring the lens of {videos[v]['video']} against the photos")
+                try: lens = pp.measure_lens(vc, pcams, L, lambda i: storage.read_bytes(ROOT / vc[i]['key']), lambda j: storage.read_bytes(ROOT / pcams[j]['key']),
+                                            progress=lambda msg: progress('cameras', 85, msg))
+                except Exception as e:  # never fail the whole model over one video: keep the assumed lens
+                    lens = pp.measure_lens(vc, [], None, None, None); lens['error'] = str(e)[:200]
+                for c in vc: c['span'] = pp.VIDEO_SPAN_DEG
+                d = pp.refine_directions(vc, L[S], lambda i: small_copy(vc[i]), lambda msg: progress('cameras', 87, msg))
+                videos[v].update(frames_placed=len(vc), lens=lens, directions_corrected=d['refined'])
+            copies.clear()
+            pp.write_text_model(work / 'sparse' / '0', cams, [c['name'] for c in cams])
             on_cloud = pp.check(cams, L)
             progress('exporting', 92, 'Preparing the model for the viewer')
             # viewer: the structure in web/points.ply, trees and the rest in web/context.ply (drawn faint, so they do not hide it)
             rng = np.random.default_rng(0); idx_s, idx_c = np.flatnonzero(S), np.flatnonzero(~S)
             web = rng.choice(idx_s, min(len(idx_s), WEB_FOCUS_POINTS), replace=False); ctx = even_sample(idx_c, L, WEB_CONTEXT_POINTS, rng)
             web_files, n_web = reconstruct.export_web(work, M, {'points': L[web], 'colors': cloud['colors'][web]}, None,
-                                                      [{'name': n, 'center': c['C'].tolist(), 'dir': c['R'][2].tolist()} for (n, _), c in zip(posed, cams)], max_points=len(web))
+                                                      [{'name': c['name'], 'center': c['C'].tolist(), 'dir': c['R'][2].tolist()} for c in cams], max_points=len(web))
             reconstruct.write_ply(work / 'web' / 'context.ply', reconstruct._apply(M, L[ctx]).astype(np.float32), cloud['colors'][ctx]); web_files['web_context'] = 'web/context.ply'
             view = pc.clear_view(L, S, sinfo, M)
-            info['cameras'] = {'source': 'photo metadata (RTK position, gimbal angles, lens calibration)', **pinfo, 'photos': len(cams),
-                               'rtk_fixed': sum(m['rtk'] for _, m in posed), 'on_cloud_pct': on_cloud,
+            info['cameras'] = {'source': 'photo metadata (RTK position, gimbal angles, lens calibration)', **pinfo, 'photos': sum(c['video'] is None for c in cams),
+                               'video_frames': sum(c['video'] is not None for c in cams), 'rtk_fixed': sum(c['meta']['rtk'] for c in cams), 'on_cloud_pct': on_cloud,
                                'takeoff_above_ground_m': round(takeoff, 2) if takeoff is not None else None}
-            result = {'registered_images': len(cams), 'images_total': len(photos), 'sparse_points': 0, 'mean_reprojection_error_px': None,
+            if videos: info['videos'] = list(videos.values())
+            result = {'registered_images': len(cams), 'images_total': len(photos) + len(frames), 'sparse_points': 0, 'mean_reprojection_error_px': None,
                       'dense': True, 'dense_points': int(F.sum()), 'mesh_faces': 0, 'sparse_model': 'sparse/0', 'camera_source': 'metadata',
                       'files': {'dense_ply': 'dense/fused.ply', 'log': 'colmap.log', **web_files}, 'web_points': n_web,
                       'transform': M.round(8).tolist(), 'boxes_available': True, 'view': view,
-                      'scale': {'m_per_unit': round(1 / s, 6), 'method': 'pointcloud', 'rtk': all(m['rtk'] for _, m in posed), 'cameras': len(cams),
+                      'scale': {'m_per_unit': round(1 / s, 6), 'method': 'pointcloud', 'rtk': all(c['meta']['rtk'] for c in cams), 'cameras': len(cams),
                                 'note': f"from the uploaded point cloud ({cloud['units']})"}}
             if on_cloud < 50: result['warning'] = (f'Only {on_cloud}% of the photos look at the point cloud: it may show a different place, '
                                                    "or the photos' positions do not match its coordinate system; 3D boxes may be misplaced")
@@ -267,9 +336,9 @@ def _pointcloud_model(payload, progress, work):
             sel = np.random.default_rng(0).choice(len(L), k, replace=False) if len(L) > k else slice(None)
             reconstruct.write_ply(web / 'points.ply', reconstruct._apply(M, L[sel]).astype(np.float32), cloud['colors'][sel])
             (web / 'cameras.json').write_text('[]')
-            why = ('no photos to place the 3D boxes' if not photos else 'the point cloud has no coordinate system' if crs is None
+            why = ('no photos to place the 3D boxes' if not photos and not frames else 'the point cloud has no coordinate system' if crs is None
                    else 'the photos have no drone position and camera angles in their metadata')
-            result = {'registered_images': 0, 'images_total': len(photos), 'sparse_points': 0, 'dense': True, 'dense_points': int(len(L)), 'mesh_faces': 0,
+            result = {'registered_images': 0, 'images_total': len(photos) + len(frames), 'sparse_points': 0, 'dense': True, 'dense_points': int(len(L)), 'mesh_faces': 0,
                       'files': {'web_points': 'web/points.ply', 'web_cameras': 'web/cameras.json', 'dense_ply': 'dense/fused.ply', 'log': 'colmap.log'},
                       'web_points': int(k), 'transform': M.round(8).tolist(), 'boxes_available': False, 'boxes_note': f'3D boxes are not available: {why}',
                       'scale': {'m_per_unit': round(1 / s, 6), 'method': 'pointcloud', 'note': f"from the uploaded point cloud ({cloud['units']})"}}

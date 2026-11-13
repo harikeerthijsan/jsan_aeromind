@@ -31,6 +31,14 @@ def status():
     if not exe: return 'not_found'
     return 'ready' if Path(exe).is_file() or shutil.which(exe) else 'missing'  # missing = COLMAP_PATH points nowhere
 
+def image_names(media):
+    """Each image's name in a model built from Media rows (id, parent_media_id, content_type, filename, storage_key):
+    photos/00000.jpg ... for photos in file-name (capture) order, frames/<media id>.jpg for frames taken from a video."""
+    photos = sorted([m for m in media if m.parent_media_id is None and m.content_type.startswith('image/')], key=lambda m: (m.filename.lower(), m.id))
+    names = {m.id: f'photos/{i:05d}{Path(m.storage_key).suffix.lower()}' for i, m in enumerate(photos)}
+    names.update({m.id: f'frames/{m.id}.jpg' for m in media if m.parent_media_id is not None and m.content_type.startswith('image/')})
+    return names
+
 def info():
     from . import video_meta
     return {'status': status(), 'colmap': colmap_exe() or None, 'colmap_path_env': os.getenv('COLMAP_PATH') or None, 'video_stride': VIDEO_STRIDE,

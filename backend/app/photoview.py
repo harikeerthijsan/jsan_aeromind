@@ -25,7 +25,7 @@ def _sparse_dir(work: Path, quality: dict) -> Path | None:
     return None
 
 def load(model_id: int, work: Path, dense: Path, quality: dict, photos: list):
-    """photos: the build's photos (Media rows, sorted as the build named them photos/00000 ...)."""
+    """photos: the build's photos and video frames (Media rows; named as reconstruct.image_names names them)."""
     import numpy as np, tempfile, shutil
     from . import registration, reconstruct
     with _lock:
@@ -42,7 +42,7 @@ def load(model_id: int, work: Path, dense: Path, quality: dict, photos: list):
     M = np.asarray(quality.get('transform') or np.eye(4), float); s = float(np.linalg.norm(M[:3, 0]))
     mpu = (quality.get('scale') or {}).get('m_per_unit')
     sample = P[::max(1, len(P) // 200000)].astype(np.float64) @ M[:3, :3].T + M[:3, 3]  # viewer frame (+Y up), for the ground level
-    names = {m.id: f'photos/{i:05d}{Path(m.storage_key).suffix.lower()}' for i, m in enumerate(photos)}
+    names = reconstruct.image_names(photos)
     model = {'P': P, 'M': M, 's': s, 'mpu': float(mpu) if mpu else None, 'ground': float(np.percentile(sample[:, 1], 1)),
              'poses': poses, 'cams': cams, 'names': names, 'photos': {m.id: m for m in photos}}
     with _lock:
