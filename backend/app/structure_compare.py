@@ -1,0 +1,87 @@
+"""What changed on a structure between two surveys: compares two fits' params (app/structure_fit.py) of one fitter version.
+
+Pure Python (the Railway server runs it). A difference only counts when it is larger than the measurement itself could
+explain (THRESHOLDS); a value either survey marks uncertain is 'not_comparable', never 'changed'. Each change names the
+member to colour in the 3D Twin: 'ref' in the current fit, 'previous_ref' in the previous one (a removed part).
+"""
+
+THRESHOLDS = {
+    'height': 0.05,            # m
+    'diameter': 0.010,         # m, shaft base / top
+    'lean': 1.5,               # mm/m
+    'lean_direction': 20.0,    # degrees, only while both leans exceed LEAN_HAS_DIRECTION
+    'shroud_z': 0.10,          # m, shroud bottom / top
+    'shroud_d': 0.03,          # m
+    'collar_z': 0.15,          # m, a collar this close in height is the same collar
+    'bearing': 20.0,           # degrees, an attachment / run this close round the pole is the same one
+}
+LEAN_HAS_DIRECTION = 2.0       # mm/m: a smaller lean has no meaningful direction
+
+
+def _angle(a, b):
+    """Signed difference b - a in degrees, -180..180."""
+    return (b - a + 180) % 360 - 180
+
+
+def _change(item, kind, ref=None, previous=None, current=None, unit=None, threshold=None, previous_ref=None):
+    c = {'item': item, 'kind': kind, 'ref': ref, 'previous': previous, 'current': current, 'delta': None, 'unit': unit, 'threshold': threshold}
+    if kind == 'changed': c['delta'] = round(_angle(previous, current), 3) if unit == 'deg' else round(current - previous, 4)
+    if previous_ref: c['previous_ref'] = previous_ref
+    return c
+
+
+def _scalar(out, item, ref, prev, cur, limit, unit='m'):
+    if prev is not None and cur is not None and abs(_angle(prev, cur) if unit == 'deg' else cur - prev) > limit:
+        out.append(_change(item, 'changed', ref, prev, cur, unit, limit))
+
+
+def _mid(b):
+    span = (b['bearing1'] - b['bearing0']) % 360; return (b['bearing0'] + span / 2) % 360
+
+
+def _pair(prev, cur, same):
+    """One-to-one matching (best first) of two lists under a same(p, c) -> score | None rule; returns matched index pairs."""
+    pairs = sorted((s, i, j) for i, p in enumerate(prev) for j, c in enumerate(cur) if (s := same(p, c)) is not None)
+    used_p, used_c, out = set(), set(), []
+    for _, i, j in pairs:
+        if i not in used_p and j not in used_c: used_p.add(i); used_c.add(j); out.append((i, j))
+    return out
+
+
+def _parts(out, item, key, prev, cur, same):
+    """Parts listed in both surveys: matched ones are the same part; the rest were added or removed."""
+    prev, cur = prev or [], cur or []; matched = _pair(prev, cur, same)
+    for j in sorted(set(range(len(cur))) - {j for _, j in matched}):
+        out.append(_change(item, 'added', f'{key}[{j}]', None, cur[j]))
+    for i in sorted(set(range(len(prev))) - {i for i, _ in matched}):
+        out.append(_change(item, 'removed', None, prev[i], None, previous_ref=f'{key}[{i}]'))
+
+
+def compare(prev, cur):
+    """Changes from the previous fit's params to the current one's."""
+    T = THRESHOLDS; out = []
+    top_ref = 'shroud' if cur.get('shroud') else 'shaft'
+    _scalar(out, 'height', top_ref, prev.get('height'), cur.get('height'), T['height'])
+    ps, cs = prev.get('shaft') or {}, cur.get('shaft') or {}
+    for k in ('d_base', 'd_top'): _scalar(out, f'shaft.{k}', 'shaft', ps.get(k), cs.get(k), T['diameter'])
+    pl, cl = prev.get('lean') or {}, cur.get('lean') or {}
+    if pl and cl:
+        if pl.get('uncertain') or cl.get('uncertain'): out.append(_change('lean', 'not_comparable', 'shaft'))
+        else:
+            _scalar(out, 'lean.mm_per_m', 'shaft', pl['mm_per_m'], cl['mm_per_m'], T['lean'], 'mm/m')
+            if min(pl['mm_per_m'], cl['mm_per_m']) > LEAN_HAS_DIRECTION:
+                _scalar(out, 'lean.direction_deg', 'shaft', pl['direction_deg'], cl['direction_deg'], T['lean_direction'], 'deg')
+    pS, cS = prev.get('shroud'), cur.get('shroud')
+    if pS and not cS: out.append(_change('shroud', 'removed', None, pS, None, previous_ref='shroud'))
+    elif cS and not pS: out.append(_change('shroud', 'added', 'shroud', None, cS))
+    elif pS and cS:
+        for k in ('z0', 'z1'): _scalar(out, f'shroud.{k}', 'shroud', pS.get(k), cS.get(k), T['shroud_z'])
+        _scalar(out, 'shroud.d', 'shroud', pS.get('d'), cS.get('d'), T['shroud_d'])
+    _parts(out, 'collar', 'collars', prev.get('collars'), cur.get('collars'),
+           lambda p, c: abs(p['z0'] - c['z0']) if abs(p['z0'] - c['z0']) <= T['collar_z'] else None)
+    overlap = lambda p, c: min(p['z1'], c['z1']) - max(p['z0'], c['z0'])
+    _parts(out, 'attachment', 'attachments', prev.get('attachments'), cur.get('attachments'),
+           lambda p, c: abs(_angle(_mid(p), _mid(c))) if overlap(p, c) > 0 and abs(_angle(_mid(p), _mid(c))) <= T['bearing'] else None)
+    _parts(out, 'run', 'runs', prev.get('runs'), cur.get('runs'),
+           lambda p, c: abs(_angle(p['bearing'], c['bearing'])) if overlap(p, c) > 0 and abs(_angle(p['bearing'], c['bearing'])) <= T['bearing'] else None)
+    return out

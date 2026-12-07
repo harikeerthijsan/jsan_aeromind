@@ -176,7 +176,7 @@ is `null` with a note; `changes` are still computed from `params`.
 | structure | new in this survey / not found in this survey |
 
 Each change: `{"item", "ref", "kind": "changed|added|removed|not_comparable", "previous",
-"current", "delta", "unit", "threshold"}`. A value marked uncertain in either survey gives
+"current", "delta", "unit", "threshold"}` plus `previous_ref` for a removed part (the previous member to draw red). A value marked uncertain in either survey gives
 `not_comparable`, never `changed`.
 
 ## 5. 3D Twin

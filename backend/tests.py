@@ -1914,3 +1914,61 @@ def test_fit_structures_worker_reads_the_model_cloud():
     out = tasks.fit_structures({'cloud': 'fit_test_1/dense/fused.ply', 'seeds': [[2, 1]]})
     json.dumps(out)  # no numpy left in it
     assert out['fitter_version'] == 'monopole-1' and len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
+
+# ---------- structures: what counts as a change between two surveys ----------
+def _params(**over):
+    import copy
+    p = {'height': 15.6, 'shaft': {'z0': 0, 'z1': 13.2, 'd_base': .638, 'd_top': .394},
+         'lean': {'mm_per_m': 4.0, 'direction_deg': 100.0, 'uncertain': False}, 'shroud': {'z0': 13.2, 'z1': 15.2, 'd': 1.17},
+         'collars': [{'z0': 9.27, 'z1': 10.1, 'projection': .34}, {'z0': 11.52, 'z1': 13.1, 'projection': .25}],
+         'attachments': [{'kind': 'box', 'z0': 8.8, 'z1': 10.4, 'bearing0': 270, 'bearing1': 342, 'depth': .39}],
+         'runs': [{'kind': 'cable', 'bearing': 345, 'z0': 2.9, 'z1': 11.3, 'offset': .1}]}
+    p = copy.deepcopy(p)
+    for k, v in over.items():
+        tgt = p; *path, last = k.split('__')
+        for part in path: tgt = tgt[part]
+        tgt[last] = v
+    return p
+
+def _kinds(changes): return {(c['item'], c['kind']) for c in changes}
+
+def test_structure_compare_same_survey_has_no_changes():
+    from app.structure_compare import compare
+    assert compare(_params(), _params()) == []
+
+def test_structure_compare_thresholds():
+    from app.structure_compare import compare
+    assert compare(_params(), _params(height=15.6 + .049)) == []
+    c = compare(_params(), _params(height=15.6 + .051)); assert _kinds(c) == {('height', 'changed')}
+    assert c[0]['delta'] == pytest.approx(.051) and c[0]['unit'] == 'm' and c[0]['threshold'] == .05 and c[0]['ref'] == 'shroud'
+    assert compare(_params(), _params(shaft__d_base=.638 + .009)) == []
+    assert _kinds(compare(_params(), _params(shaft__d_top=.394 - .011))) == {('shaft.d_top', 'changed')}
+    assert compare(_params(), _params(lean__mm_per_m=5.4)) == []
+    assert _kinds(compare(_params(), _params(lean__mm_per_m=5.6))) == {('lean.mm_per_m', 'changed')}
+    assert compare(_params(), _params(lean__direction_deg=119)) == []
+    assert _kinds(compare(_params(), _params(lean__direction_deg=121))) == {('lean.direction_deg', 'changed')}
+    small = _params(lean__mm_per_m=1.5); assert compare(small, _params(lean__mm_per_m=1.5, lean__direction_deg=200)) == []  # too small to have a direction
+    assert compare(_params(), _params(shroud__z0=13.29)) == []
+    assert _kinds(compare(_params(), _params(shroud__z1=15.31))) == {('shroud.z1', 'changed')}
+    assert _kinds(compare(_params(), _params(shroud__d=1.21))) == {('shroud.d', 'changed')}
+    assert _kinds(compare(_params(), _params(shroud=None))) == {('shroud', 'removed')}
+
+def test_structure_compare_uncertain_lean_is_not_comparable():
+    from app.structure_compare import compare
+    c = compare(_params(lean__uncertain=True), _params(lean__mm_per_m=9.0))
+    assert _kinds(c) == {('lean', 'not_comparable')} and c[0]['previous'] is None and c[0]['current'] is None
+
+def test_structure_compare_collars_attachments_and_runs():
+    from app.structure_compare import compare
+    moved = _params(collars=[{'z0': 9.27 + .14, 'z1': 10.2, 'projection': .3}, {'z0': 11.52, 'z1': 13.1, 'projection': .25}])
+    assert compare(_params(), moved) == []  # within 0.15 m: the same collar
+    c = compare(_params(), _params(collars=[{'z0': 9.27 + .16, 'z1': 10.2, 'projection': .3}, {'z0': 11.52, 'z1': 13.1, 'projection': .25}]))
+    assert _kinds(c) == {('collar', 'added'), ('collar', 'removed')}
+    assert {x['ref'] for x in c if x['kind'] == 'added'} == {'collars[0]'} and {x['previous_ref'] for x in c if x['kind'] == 'removed'} == {'collars[0]'}
+    turned = _params(attachments=[{'kind': 'box', 'z0': 8.8, 'z1': 10.4, 'bearing0': 285, 'bearing1': 357, 'depth': .39}])  # middle 15 deg round
+    assert compare(_params(), turned) == []
+    c = compare(_params(), _params(attachments=[]) | {'attachments': [{'kind': 'box', 'z0': 6.0, 'z1': 7.0, 'bearing0': 270, 'bearing1': 342, 'depth': .3}]})
+    assert _kinds(c) == {('attachment', 'added'), ('attachment', 'removed')}
+    c = compare(_params(), _params(runs=[{'kind': 'cable', 'bearing': 345 + 25, 'z0': 2.9, 'z1': 11.3, 'offset': .1}]))
+    assert _kinds(c) == {('run', 'added'), ('run', 'removed')}
+    assert compare(_params(), _params(runs=[{'kind': 'pegs', 'bearing': 355, 'z0': 2.9, 'z1': 11.3, 'offset': .1}])) == []  # pegs vs cable is not a change
