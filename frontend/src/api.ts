@@ -64,3 +64,18 @@ export async function uploadChunked<T>(inspectionId:number,kind:'media'|'pointcl
  try{await Promise.all(Array.from({length:Math.min(3,s.parts)},worker));
   return await request<T>(`/api/v1/chunked-uploads/${s.upload_id}/complete`,{method:'POST'})}
  catch(e){request(`/api/v1/chunked-uploads/${s.upload_id}`,{method:'DELETE'}).catch(()=>{});throw e}}
+// Structures: CAD models of the monopoles fitted in LiDAR models, compared between surveys (backend app/structure_fit.py)
+export type StructureMember={ref:string}&({type:'frustum';p0:number[];p1:number[];r0:number;r1:number}|{type:'ring';c:number[];axis:number[];r:number;h:number}|{type:'box';center:number[];size:number[];bearing:number}|{type:'polyline';points:number[][]});
+export type StructureParams={height:number;shaft?:{z0:number;z1:number;d_base:number;d_top:number;rms_mm:number;slices:number};lean?:{mm_per_m:number;direction_deg:number;uncertain:boolean};
+ shroud?:{z0:number;z1:number|null;d:number}|null;collars?:{z0:number;z1:number;projection:number}[];attachments?:{kind:string;z0:number;z1:number;bearing0:number;bearing1:number;depth:number}[];
+ runs?:{kind:string;bearing:number;z0:number;z1:number;offset:number;spacing?:number}[];coverage?:{usable_slices_pct:number;seen_around_pct:number}};
+export type Structure={id:number;site_id:number;label:string;kind:string;easting:number;northing:number;crs:string|null;ground_z:number|null;created_at:string;retired_at:string|null};
+export type StructureChange={item:string;kind:'changed'|'added'|'removed'|'not_comparable';ref:string|null;previous_ref?:string;previous:unknown;current:unknown;delta:number|null;unit:string|null;threshold:number|null};
+export type StructureView={structure:Structure;fit:{id:number;model_id:number;inspection_id:number;fitter_version:string;status:'ok'|'partial'|'failed';note:string|null;params:StructureParams;geometry:StructureMember[]};
+ previous:{fit_id:number;inspection_id:number;inspection_label:string;date:string;model_id:number;status:string;params:StructureParams;geometry:StructureMember[]|null}|null;previous_reason:string|null;changes:StructureChange[]};
+export type FitState={state:'queued'|'running'|'done'|'failed';at:string;found?:number;error?:string;fitter_version?:string};
+export type ModelStructures={model_id:number;state:FitState|null;structures:StructureView[];not_found:{structure:Structure;previous:{inspection_id:number;model_id:number;params:StructureParams}}[]};
+export const modelStructures=(modelId:number)=>request<ModelStructures>(`/api/v1/models/${modelId}/structures`);
+export const refitStructures=(modelId:number)=>request<{model_id:number;state:string}>(`/api/v1/models/${modelId}/fit-structures`,{method:'POST'});
+export const updateStructure=(id:number,body:{label?:string;retired?:boolean})=>request<Structure>(`/api/v1/structures/${id}`,json('PATCH',body));
+export const downloadStructureChanges=(siteId:number,code:string)=>download(`/api/v1/sites/${siteId}/structure-changes.csv`,`${code}_structure_changes.csv`);
