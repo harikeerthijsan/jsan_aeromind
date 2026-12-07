@@ -2,10 +2,11 @@ import {useEffect,useMemo,useRef,useState} from 'react';
 import {Canvas,ThreeEvent,useFrame,useThree} from '@react-three/fiber';import {OrbitControls,Grid,TransformControls} from '@react-three/drei';import {LabelAnchor} from './Label3D';
 import PointCloudPanel from './PointCloudPanel';
 import PotreeView,{copcClouds,corners} from './PotreeView';
+import StructureLayer,{structureFocus} from './StructureLayer';
 import ViewToolbar,{ColourMode,ViewMode} from './ViewToolbar';
 import * as THREE from 'three';import {PLYLoader} from 'three/examples/jsm/loaders/PLYLoader.js';
 import {Box,Play,AlertTriangle,Download,Camera,Image as ImageIcon,Film,CheckCircle2,Layers,Maximize,Minimize,X} from 'lucide-react';
-import {API,request,Inspection,Job,Media,RegistrationCandidate,getAuthToken} from './api';
+import {API,request,Inspection,Job,Media,RegistrationCandidate,StructureView,getAuthToken} from './api';
 
 // 3D models built by COLMAP photogrammetry (backend app/reconstruct.py)
 type ReconInfo={status:string;colmap:string|null;colmap_path_env:string|null;video_stride:number;max_images:number;dense_max_size:number};
@@ -203,7 +204,7 @@ function MeasurePicker({object,onPick}:{object:THREE.Object3D;onPick:(point:Meas
   el.addEventListener('pointerdown',onDown);el.addEventListener('pointerup',onUp);
   return()=>{el.removeEventListener('pointerdown',onDown);el.removeEventListener('pointerup',onUp);el.style.cursor=prev}},[gl,camera,object]);
  return null}
-export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMarker,editingMarker,markerEditMode='translate',focusRequest=0,onMarkerPick,onMarkerTransform,measurementMode,measurementPoints=[],onMeasurementPoint}:{model:Model3D;mode:'points'|'mesh';pointSize:number;showCams:boolean;markers?:RegistrationCandidate[];selectedMarker?:number|null;editingMarker?:number|null;markerEditMode?:MarkerEditMode;focusRequest?:number;onMarkerPick?:(id:number)=>void;onMarkerTransform?:(id:number,position:[number,number,number],yaw:number)=>void;measurementMode?:MeasurementMode|null;measurementPoints?:MeasurementPoint[];onMeasurementPoint?:(point:MeasurementPoint)=>void}){
+export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMarker,editingMarker,markerEditMode='translate',focusRequest=0,onMarkerPick,onMarkerTransform,measurementMode,measurementPoints=[],onMeasurementPoint,structures,structureCompare=false,selectedStructure=null,onStructurePick,cloudOpacity=1}:{model:Model3D;mode:'points'|'mesh';pointSize:number;showCams:boolean;markers?:RegistrationCandidate[];selectedMarker?:number|null;editingMarker?:number|null;markerEditMode?:MarkerEditMode;focusRequest?:number;onMarkerPick?:(id:number)=>void;onMarkerTransform?:(id:number,position:[number,number,number],yaw:number)=>void;measurementMode?:MeasurementMode|null;measurementPoints?:MeasurementPoint[];onMeasurementPoint?:(point:MeasurementPoint)=>void;structures?:StructureView[];structureCompare?:boolean;selectedStructure?:number|null;onStructurePick?:(id:number)=>void;cloudOpacity?:number}){
  // point cloud models: the full survey, streamed by Potree from its COPC copy (every point); the preview below stays for
  // measuring and moving boxes, and while the COPC is still being built
  const isCloud=model.quality?.source==='pointcloud',[clouds,setClouds]=useState<Awaited<ReturnType<typeof copcClouds>>|null>(null),[preview,setPreview]=useState(false);
@@ -212,13 +213,15 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
   const load=()=>copcClouds(model.inspection_id).then(c=>{if(!live)return;setClouds(c);if(!c.some(x=>x.copc_url)&&c.some(x=>['queued','converting'].includes(x.copc_status||'')))timer=window.setTimeout(load,15000)}).catch(()=>{});
   load();return()=>{live=false;clearTimeout(timer)}},[model.id]);
  const q=model.quality as Model3D['quality']&{transform?:number[][];pointcloud?:{origin?:number[]}};
- const full=isCloud&&ready.length>0&&!preview&&!measurementMode&&editingMarker==null&&!!q.transform&&!!q.pointcloud?.origin;
+ const full=isCloud&&ready.length>0&&!preview&&!measurementMode&&editingMarker==null&&!structures&&!!q.transform&&!!q.pointcloud?.origin;
  const useMesh=mode==='mesh'&&!!model.urls.web_mesh;const {geo,err}=usePly(full?undefined:useMesh?model.urls.web_mesh:model.urls.web_points);
  const [selectedCam,setSelectedCam]=useState<Cam|null>(null);
  const obj=useMemo(()=>{if(!geo)return null;const colors=!!geo.getAttribute('color');
   if(useMesh){geo.computeVertexNormals();return new THREE.Mesh(geo,new THREE.MeshStandardMaterial({vertexColors:colors,color:colors?'#ffffff':'#c8d3de',side:THREE.DoubleSide,roughness:.9}))}
   return new THREE.Points(geo,new THREE.PointsMaterial({size:pointSize,vertexColors:colors,color:colors?'#ffffff':'#9fd0ff',sizeAttenuation:true}))},[geo,useMesh]);
  useEffect(()=>{if(obj instanceof THREE.Points)(obj.material as THREE.PointsMaterial).size=pointSize},[obj,pointSize]);
+ useEffect(()=>{if(!obj)return;const mat=(obj as THREE.Points).material as THREE.Material,o=structures?cloudOpacity:1;  // CAD view: the cloud faded behind the members
+  mat.transparent=o<1;mat.opacity=o;mat.depthWrite=o>=1;obj.visible=o>0;mat.needsUpdate=true},[obj,structures,cloudOpacity]);
  // point cloud models: trees, ground and buildings around the structure come separately, so trees in front of a tower
  // can be made see-through or hidden instead of hiding its lower half
  const [trees,setTrees]=useState<TreesMode>('shown');const ctx=usePly(useMesh?undefined:model.urls.web_context);
@@ -238,7 +241,9 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
  useEffect(()=>{for(const o of [obj,ctxObj]){if(!o)continue;const mat=(o as THREE.Points).material as THREE.Material;mat.clippingPlanes=clipPlanes;mat.needsUpdate=true}},[obj,ctxObj,clipPlanes]);
  useEffect(()=>{if(isolated!=null&&isolated!==selectedMarker)setIsolated(selectedMarker??null)},[selectedMarker]);  // the close-up follows the selection
  useEffect(()=>{if(!showCams)setSelectedCam(null)},[showCams]);
- const label=useRef<HTMLDivElement>(null),sel=markers.find(m=>m.id===selectedMarker);// selected box label, positioned by LabelAnchor
+ const label=useRef<HTMLDivElement>(null),sel=markers.find(m=>m.id===selectedMarker);
+ const structureView=structures?.find(v=>v.structure.id===selectedStructure),focusOn=structureView&&q.transform?structureFocus(structureView,q.transform):null;
+ const structureMarker=focusOn?{id:-structureView!.structure.id,x:focusOn.center.x,y:focusOn.center.z,z:focusOn.center.y,size_w:0,size_h:focusOn.size,size_d:0} as unknown as RegistrationCandidate:undefined;  // the camera goes to it like to a box// selected box label, positioned by LabelAnchor
  const cameraRoot=model.urls.web_cameras?.replace(/\/web\/cameras\.json(?:\?.*)?$/,'')||'',cameraImage=selectedCam?`${API}${cameraRoot}/images/${selectedCam.name.split('/').map(encodeURIComponent).join('/')}`:'';
  const converting=(clouds||[]).find(c=>['queued','converting'].includes(c.copc_status||'')),failed=(clouds||[]).find(c=>c.copc_status==='failed');
  const lidarBar=isCloud&&(ready.length>0||converting||failed)&&<div style={{position:'absolute',left:12,top:12,zIndex:6,display:'flex',alignItems:'center',gap:4,padding:'4px 6px',borderRadius:8,background:'rgba(15,31,49,.85)',border:'1px solid #2d5878',color:'#cfe0ee',fontSize:11}}>
@@ -260,7 +265,8 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
    {obj&&<primitive object={obj}/>}{ctxObj&&trees!=='hidden'&&<primitive object={ctxObj}/>}{obj&&measurementMode&&onMeasurementPoint&&<MeasurePicker object={obj} onPick={onMeasurementPoint}/>} {showCams&&<Cameras url={model.urls.web_cameras} selected={selectedCam?.name} onPick={setSelectedCam}/>} {!measurementMode&&<RegistrationMarkers markers={isolated!=null?markers.filter(m=>m.id===isolated):markers} selected={selectedMarker} editing={editingMarker} editMode={markerEditMode} onPick={onMarkerPick} onTransform={onMarkerTransform}/>} {measurementMode&&<MeasurementLayer mode={measurementMode} points={measurementPoints}/>}<LabelAnchor target={label} position={sel?[sel.x,sel.z+(sel.size_h??.2)/2+.05,sel.y]:null}/>
    <Grid position={[0,-5.2,0]} args={[30,30]} cellColor="#22405c" sectionColor="#2d5878" fadeDistance={45}/><OrbitControls makeDefault enableDamping target={view?.target||[0,1,0]} zoomToCursor={pan}
     mouseButtons={pan?{LEFT:THREE.MOUSE.PAN,MIDDLE:THREE.MOUSE.PAN,RIGHT:THREE.MOUSE.ROTATE}:{LEFT:THREE.MOUSE.ROTATE,MIDDLE:THREE.MOUSE.PAN,RIGHT:THREE.MOUSE.PAN}}/>
-   <ViewNav object={obj} cmd={navCmd} markers={markers} onBox={onMarkerPick}/><CameraFocus marker={sel} request={focusRequest+focusLocal}/>
+   <ViewNav object={obj} cmd={navCmd} markers={markers} onBox={onMarkerPick}/><CameraFocus marker={sel??structureMarker} request={focusRequest+focusLocal}/>
+   {structures&&q.transform&&<StructureLayer transform={q.transform} structures={structures} compare={structureCompare} selected={selectedStructure} onPick={onStructurePick}/>}
   </Canvas></div>;
 }
 
