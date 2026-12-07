@@ -155,7 +155,32 @@ def fit_one(all_points, P, xy):
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
-            'status': 'partial' if seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params, 'geometry': []}
+            'status': 'partial' if seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
+            'geometry': _members(params, c0, slope, ground, p)}
+
+
+def _members(params, c0, slope, ground, taper):
+    """CAD members to draw, in the cloud's local metres. Each names the params item it draws ('ref'), so the viewer can
+    colour a member by its change. frustum: shaft / shroud; ring: collar; box: attachment (size = across, out, up; bearing
+    = the way it faces); polyline: pegs, cable, lightning rod."""
+    at = lambda h: [*(c0 + slope * h).round(4).tolist(), round(ground + h, 4)]  # point on the axis, h above the ground
+    out_at = lambda h, brg, d: [round(at(h)[0] + d * np.sin(np.radians(brg)), 4), round(at(h)[1] + d * np.cos(np.radians(brg)), 4), round(ground + h, 4)]
+    rad = lambda h: float(np.polyval(taper, h)); sh = params['shaft']
+    G = [{'type': 'frustum', 'ref': 'shaft', 'p0': at(0.0), 'p1': at(sh['z1']), 'r0': round(sh['d_base'] / 2, 4), 'r1': round(sh['d_top'] / 2, 4)}]
+    S = params['shroud']
+    if S and S.get('z1'):
+        G.append({'type': 'frustum', 'ref': 'shroud', 'p0': at(S['z0']), 'p1': at(S['z1']), 'r0': S['d'] / 2, 'r1': S['d'] / 2})
+        if params['height'] > S['z1'] + .15: G.append({'type': 'polyline', 'ref': 'height', 'points': [at(S['z1']), at(params['height'])]})
+    for i, c in enumerate(params['collars']):
+        G.append({'type': 'ring', 'ref': f'collars[{i}]', 'c': at((c['z0'] + c['z1']) / 2), 'axis': [*slope.round(5).tolist(), 1.0],
+                  'r': round(rad((c['z0'] + c['z1']) / 2) + c['projection'], 4), 'h': round(max(c['z1'] - c['z0'], .03), 3)})
+    for i, b in enumerate(params['attachments']):
+        span = (b['bearing1'] - b['bearing0']) % 360; mid = (b['bearing0'] + span / 2) % 360; h = (b['z0'] + b['z1']) / 2; r = rad(h)
+        G.append({'type': 'box', 'ref': f'attachments[{i}]', 'center': out_at(h, mid, r + b['depth'] / 2), 'bearing': round(mid, 1),
+                  'size': [round(2 * (r + b['depth']) * np.sin(np.radians(min(span, 180)) / 2), 3), round(b['depth'], 3), round(b['z1'] - b['z0'], 3)]})
+    for i, u in enumerate(params['runs']):
+        G.append({'type': 'polyline', 'ref': f'runs[{i}]', 'points': [out_at(h, u['bearing'], rad(h) + u['offset']) for h in (u['z0'], u['z1'])]})
+    return G
 
 
 def _attachments(Q, z, c0, slope, taper, shaft_top):

@@ -1804,3 +1804,20 @@ def test_structure_fit_finds_poles_without_seeds():
     assert abs(out[1]['params']['height'] - 11.) < .05
     n = 20000; G = np.c_[rng.uniform(-10, 10, (n, 2)), rng.normal(0, .007, n)]  # ground only
     assert sf.fit(G, np.full((n, 3), 120, np.uint8)) == []
+
+def test_structure_fit_geometry_members():
+    """CAD members in the cloud's own coordinates, each naming the measured item it draws (the viewer colours changes by it)."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(10), centre=(3., -2.), collar=(11.0, .22), box=(6.4, 7.2, 60, 120, .36), cable_at=(105, 2.9, 10.5))
+    P[:, 2] += 5.0  # ground 5 m up: members keep the cloud's heights
+    r = sf.fit(P, C, seeds=[(3, -2)])[0]; p, G = r['params'], r['geometry']
+    refs = {g['ref'] for g in G}
+    assert {'shaft', 'shroud', 'collars[0]', 'attachments[0]', 'runs[0]'} <= refs
+    shaft = next(g for g in G if g['ref'] == 'shaft')
+    assert shaft['type'] == 'frustum' and np.allclose(shaft['p0'], [3, -2, 5], atol=.03) and abs(shaft['p1'][2] - (5 + p['shaft']['z1'])) < .01
+    assert abs(shaft['r0'] - p['shaft']['d_base'] / 2) < 1e-3 and abs(shaft['r1'] - p['shaft']['d_top'] / 2) < 1e-3
+    box = next(g for g in G if g['ref'] == 'attachments[0]')
+    assert box['type'] == 'box' and abs(box['center'][2] - (5 + 6.8)) < .1 and abs((box['bearing'] + 180) % 360 - 180) < 8  # faces north
+    assert box['center'][1] > -2 + .3  # north of the pole
+    cable = next(g for g in G if g['ref'] == 'runs[0]'); assert cable['type'] == 'polyline' and len(cable['points']) >= 2

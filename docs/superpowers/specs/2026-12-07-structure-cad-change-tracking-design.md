@@ -87,7 +87,7 @@ Two new tables (created at startup by `Base.metadata.create_all`; no migration s
 `quality.pointcloud.origin` of the model), so the viewer places them with the model's `transform`:
 `{"type": "frustum", "p0": [x,y,z], "p1": [x,y,z], "r0", "r1"}` (shaft sections, shroud),
 `{"type": "ring", "c": [x,y,z], "axis": [..], "r", "h"}` (collars),
-`{"type": "box", "center": [..], "size": [w,d,h], "yaw"}` (attachments),
+`{"type": "box", "center": [..], "size": [across,out,up], "bearing"}` (attachments, bearing = the way it faces),
 `{"type": "polyline", "points": [[..],..]}` (pegs, cables). Every member carries the `params` item it
 came from (`"ref": "attachments[0]"`) so the viewer can colour it by change.
 
