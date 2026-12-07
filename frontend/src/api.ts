@@ -67,7 +67,8 @@ export async function uploadChunked<T>(inspectionId:number,kind:'media'|'pointcl
 // Structures: CAD models of the monopoles fitted in LiDAR models, compared between surveys (backend app/structure_fit.py)
 export type StructureMember={ref:string}&({type:'frustum';p0:number[];p1:number[];r0:number;r1:number}|{type:'ring';c:number[];axis:number[];r:number;h:number}|{type:'box';center:number[];size:number[];bearing:number}|{type:'polyline';points:number[][]});
 export type StructureParams={height:number;shaft?:{z0:number;z1:number;d_base:number;d_top:number;rms_mm:number;slices:number};lean?:{mm_per_m:number;direction_deg:number;uncertain:boolean};
- shroud?:{z0:number;z1:number|null;d:number}|null;collars?:{z0:number;z1:number;projection:number}[];attachments?:{kind:string;z0:number;z1:number;bearing0:number;bearing1:number;depth:number}[];
+ shroud?:{z0:number;z1:number|null;d:number}|null;head?:{kind:'antennas'|'shroud';z0:number;z1:number|null;rails?:number[];mast_d?:number|null}|null;
+ antennas?:{bearing:number;distance:number;z0:number;z1:number;width:number;depth:number;facing:'assumed_radial'|'measured';azimuth?:number}[];collars?:{z0:number;z1:number;projection:number}[];attachments?:{kind:string;z0:number;z1:number;bearing0:number;bearing1:number;depth:number}[];
  runs?:{kind:string;bearing:number;z0:number;z1:number;offset:number;spacing?:number}[];coverage?:{usable_slices_pct:number;seen_around_pct:number}};
 export type Structure={id:number;site_id:number;label:string;kind:string;easting:number;northing:number;crs:string|null;ground_z:number|null;created_at:string;retired_at:string|null};
 export type StructureChange={item:string;kind:'changed'|'added'|'removed'|'not_comparable';ref:string|null;previous_ref?:string;previous:unknown;current:unknown;delta:number|null;unit:string|null;threshold:number|null};

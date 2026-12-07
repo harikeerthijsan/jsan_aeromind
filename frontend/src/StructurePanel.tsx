@@ -27,7 +27,8 @@ const m2=(v?:number|null)=>v==null?'—':`${v.toFixed(2)} m`,mm=(v?:number|null)
 const statusBadge=(s:string)=>s==='ok'?'good':s==='partial'?'fair':'poor';
 const statusLabel=(s:string)=>s==='ok'?'Measured':s==='partial'?'Partly seen':'Not fitted';
 const ITEM:Record<string,string>={height:'Height','shaft.d_base':'Shaft Ø at base','shaft.d_top':'Shaft Ø at top','lean':'Lean','lean.mm_per_m':'Lean','lean.direction_deg':'Lean direction',
- shroud:'Shroud','shroud.z0':'Shroud bottom','shroud.z1':'Shroud top','shroud.d':'Shroud Ø',collar:'Collar',attachment:'Equipment / bracket',run:'Pegs or cable',structure:'Structure'};
+ shroud:'Shroud','shroud.z0':'Shroud bottom','shroud.z1':'Shroud top','shroud.d':'Shroud Ø',collar:'Collar',attachment:'Equipment / bracket',run:'Pegs or cable',structure:'Structure',
+ antenna:'Antenna','antenna.bearing':'Antenna position','antenna.z0':'Antenna bottom','antenna.z1':'Antenna top'};
 export const changeCount=(v:StructureView)=>v.changes.filter(c=>c.kind!=='not_comparable').length;
 
 function part(c:StructureChange,v:unknown){  // an added or removed part, described by where it is
@@ -35,6 +36,7 @@ function part(c:StructureChange,v:unknown){  // an added or removed part, descri
  if(c.item==='collar')return `at ${p.z0!.toFixed(2)} m, +${Math.round((p.projection||0)*100)} cm`;
  if(c.item==='run')return `${p.kind} at ${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${p.z1!.toFixed(1)} m`;
  if(c.item==='shroud')return `${p.z0!.toFixed(2)}–${(p.z1??0).toFixed(2)} m, Ø${(p.d||0).toFixed(2)} m`;
+ if(c.item==='antenna')return `${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${(p.z1??0).toFixed(1)} m`;
  return p.z0!=null?`${p.z0.toFixed(1)}–${(p.z1??p.z0).toFixed(1)} m`:'—';
 }
 function value(c:StructureChange,v:unknown){
@@ -92,6 +94,9 @@ export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:Struc
    <div className="info"><small>Height</small><b>{m2(p.height)}</b></div>
    {p.shaft&&<div className="info"><small>Shaft Ø base → top</small><b>{mm(p.shaft.d_base)} → {mm(p.shaft.d_top)}</b></div>}
    {lean&&<div className="info"><small>Lean</small><b>{lean.mm_per_m.toFixed(1)} mm/m toward {compass(lean.direction_deg)} ({Math.round(lean.direction_deg)}°){lean.uncertain?' · uncertain':''}</b></div>}
+   {p.head?.kind==='antennas'&&<div className="info"><small>Head</small><b>open, {p.antennas?.length||0} antenna{p.antennas?.length===1?'':'s'} · {p.head.z0.toFixed(2)}–{(p.head.z1??0).toFixed(2)} m</b></div>}
+   {p.antennas?.map((a,i)=><div key={i} className="info"><small>Antenna {i+1}</small><b>at {Math.round(a.bearing)}° {compass(a.bearing)} · {a.z0.toFixed(2)}–{a.z1.toFixed(2)} m · {a.distance.toFixed(2)} m out</b></div>)}
+   {p.antennas?.some(a=>a.facing==='assumed_radial')&&<p className="muted structure-facing-note">Antennas are placed where they sit round the pole; which way each one faces is not measured yet, so they are drawn facing straight out at a standard 0.45 × 0.20 m.</p>}
    {p.shroud&&<div className="info"><small>Shroud</small><b>{p.shroud.z0.toFixed(2)}–{(p.shroud.z1??0).toFixed(2)} m, Ø{p.shroud.d.toFixed(2)} m</b></div>}
    <div className="info"><small>Collars</small><b>{p.collars?.length?p.collars.map(c=>`${c.z0.toFixed(2)} m`).join(', '):'none'}</b></div>
    <div className="info"><small>Equipment / brackets</small><b>{p.attachments?.length?p.attachments.map(a=>`${a.z0.toFixed(1)}–${a.z1.toFixed(1)} m`).join(', '):'none'}</b></div>
