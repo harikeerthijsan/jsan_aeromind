@@ -1,0 +1,111 @@
+import {useEffect,useState} from 'react';
+import {AlertTriangle,ChevronDown,Download,RadioTower,RotateCw,X} from 'lucide-react';
+import {downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures} from './api';
+import type {Model3D} from './Reconstruction';
+import {CAD_COLOURS} from './StructureLayer';
+
+// Structures fitted in a LiDAR model (backend app/structure_fit.py): the 3D Twin's list on the left, the inspector on the
+// right, and what changed since the previous survey (app/structure_compare.py).
+
+/** The model's fitted structures, polled while a fit is queued or running; refit() starts a new fit. */
+export function useStructures(model:Model3D|undefined){
+ const lidar=model?.quality?.source==='pointcloud';
+ const [data,setData]=useState<ModelStructures|null>(null),[error,setError]=useState(''),[kick,setKick]=useState(0);
+ useEffect(()=>{let live=true,timer=0;setData(null);setError('');if(!model||!lidar)return;
+  const load=()=>modelStructures(model.id).then(d=>{if(!live)return;setData(d);if(['queued','running'].includes(d.state?.state||''))timer=window.setTimeout(load,10000)})
+   .catch(e=>live&&setError(String((e as Error).message||e)));
+  load();return()=>{live=false;clearTimeout(timer)}},[model?.id,kick]);
+ async function refit(){if(!model)return;setError('');
+  try{await refitStructures(model.id);setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
+ return {lidar,data,error,refit,reload:()=>setKick(k=>k+1)};
+}
+export type StructuresState=ReturnType<typeof useStructures>;
+
+const COMPASS=['N','NE','E','SE','S','SW','W','NW'];
+export const compass=(deg:number)=>COMPASS[Math.round(((deg%360)+360)%360/45)%8];
+const m2=(v?:number|null)=>v==null?'—':`${v.toFixed(2)} m`,mm=(v?:number|null)=>v==null?'—':`${Math.round(v*1000)} mm`;
+const statusBadge=(s:string)=>s==='ok'?'good':s==='partial'?'fair':'poor';
+const statusLabel=(s:string)=>s==='ok'?'Measured':s==='partial'?'Partly seen':'Not fitted';
+const ITEM:Record<string,string>={height:'Height','shaft.d_base':'Shaft Ø at base','shaft.d_top':'Shaft Ø at top','lean':'Lean','lean.mm_per_m':'Lean','lean.direction_deg':'Lean direction',
+ shroud:'Shroud','shroud.z0':'Shroud bottom','shroud.z1':'Shroud top','shroud.d':'Shroud Ø',collar:'Collar',attachment:'Equipment / bracket',run:'Pegs or cable',structure:'Structure'};
+export const changeCount=(v:StructureView)=>v.changes.filter(c=>c.kind!=='not_comparable').length;
+
+function part(c:StructureChange,v:unknown){  // an added or removed part, described by where it is
+ const p=v as {z0?:number;z1?:number;bearing?:number;kind?:string;projection?:number;d?:number}|null;if(!p)return '—';
+ if(c.item==='collar')return `at ${p.z0!.toFixed(2)} m, +${Math.round((p.projection||0)*100)} cm`;
+ if(c.item==='run')return `${p.kind} at ${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${p.z1!.toFixed(1)} m`;
+ if(c.item==='shroud')return `${p.z0!.toFixed(2)}–${(p.z1??0).toFixed(2)} m, Ø${(p.d||0).toFixed(2)} m`;
+ return p.z0!=null?`${p.z0.toFixed(1)}–${(p.z1??p.z0).toFixed(1)} m`:'—';
+}
+function value(c:StructureChange,v:unknown){
+ if(typeof v!=='number')return part(c,v);
+ return c.unit==='deg'?`${Math.round(v)}° ${compass(v)}`:c.unit==='mm/m'?`${v.toFixed(1)} mm/m`:c.item.startsWith('shaft.d')?mm(v):m2(v);
+}
+function delta(c:StructureChange){
+ if(c.delta==null)return '';const s=c.delta>0?'+':'';
+ return c.unit==='deg'?`${s}${Math.round(c.delta)}°`:c.unit==='mm/m'?`${s}${c.delta.toFixed(1)} mm/m`:c.item.startsWith('shaft.d')?`${s}${Math.round(c.delta*1000)} mm`:`${s}${(c.delta*100).toFixed(0)} cm`;
+}
+function threshold(c:StructureChange){
+ if(c.threshold==null)return '';return c.unit==='deg'?`> ${c.threshold}°`:c.unit==='mm/m'?`> ${c.threshold} mm/m`:c.item.startsWith('shaft.d')?`> ${Math.round(c.threshold*1000)} mm`:`> ${Math.round(c.threshold*100)} cm`;
+}
+const kindColour=(k:string)=>k==='changed'?CAD_COLOURS.changed:k==='added'?CAD_COLOURS.added:k==='removed'?CAD_COLOURS.removed:'#7b8d9b';
+
+export function StructureList({st,site,selected,onSelect,readOnly}:{st:StructuresState;site:Site|null;selected:number|null;onSelect:(id:number)=>void;readOnly:boolean}){
+ const d=st.data,state=d?.state?.state,views=d?.structures||[];
+ return <details className="twin-explorer-section twin-structures-section" open>
+  <summary><span>Structures</span><b>{views.length}</b><ChevronDown size={14}/></summary>
+  <div className="twin-section-body">
+   {state==='queued'&&<div className="twin-placing"><span className="twin-spinner"/>Fitting queued<small>Runs on the GPU worker; it waits while the worker is offline</small></div>}
+   {state==='running'&&<div className="twin-placing"><span className="twin-spinner"/>Fitting the structures…<small>A few minutes for a large survey</small></div>}
+   {state==='failed'&&<div className="det-error">Fitting failed: {d?.state?.error}</div>}
+   {!state&&d&&<div className="twin-placing idle">This model's structures are not fitted yet.</div>}
+   {state==='done'&&!views.length&&<div className="twin-placing idle">No monopoles found in this model.</div>}
+   {st.error&&<p className="det-error">{st.error}</p>}
+   {views.length>0&&<div className="twin-scroll-list">{views.map(v=>{const n=changeCount(v);
+    return <button key={v.structure.id} className={'tree-asset '+(selected===v.structure.id?'chosen':'')} onClick={()=>onSelect(v.structure.id)}>
+     <i className={'dot '+(v.fit.status==='ok'?'good':v.fit.status==='partial'?'fair':'poor')}/>
+     <div><b>{v.structure.label}</b><small>{v.fit.status==='failed'?'not fitted as a monopole':`${v.fit.params.height.toFixed(2)} m · ${statusLabel(v.fit.status).toLowerCase()}`}{v.previous?` · ${n?`${n} change${n===1?'':'s'}`:'no changes'}`:''}</small></div>
+     {n>0&&<span className="structure-change-count">{n}</span>}</button>})}
+    {d?.not_found.map(x=><div key={x.structure.id} className="tree-asset structure-missing"><i className="dot poor"/><div><b>{x.structure.label}</b><small>not found in this survey</small></div></div>)}
+   </div>}
+   <div className="structure-actions">
+    {!readOnly&&<button className="btn outline" onClick={st.refit} disabled={state==='queued'||state==='running'}><RotateCw size={13}/>Refit structures</button>}
+    {site&&views.length>0&&<button className="btn outline" onClick={()=>downloadStructureChanges(site.id,site.code).catch(()=>{})}><Download size={13}/>Change table</button>}
+   </div>
+  </div>
+ </details>;
+}
+
+export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:StructureView;readOnly:boolean;onClose:()=>void;onRenamed:()=>void}){
+ const {structure:s,fit,previous}=view,p=fit.params;
+ const [label,setLabel]=useState(s.label),[saving,setSaving]=useState(false),[error,setError]=useState('');
+ useEffect(()=>{setLabel(s.label);setError('')},[s.id,s.label]);
+ async function rename(){if(!label.trim()||label.trim()===s.label)return;setSaving(true);setError('');try{await updateStructure(s.id,{label:label.trim()});onRenamed()}catch(e){setError(String((e as Error).message||e))}finally{setSaving(false)}}
+ const lean=p.lean,changes=view.changes;
+ return <>
+  <div className="panel-head"><h2>Structure</h2><span className={'badge '+statusBadge(fit.status)}>{statusLabel(fit.status)}</span><button className="structure-close" onClick={onClose} title="Back to the model"><X size={15}/></button></div>
+  <div className="twin-candidate-icon"><RadioTower size={38}/></div><div className="tiny-label">{fit.status==='failed'?'NOT FITTED':'MONOPOLE'} · FITTED FROM LIDAR</div>
+  {readOnly?<h2>{s.label}</h2>:<form className="structure-rename" onSubmit={e=>{e.preventDefault();rename()}}><input value={label} maxLength={80} onChange={e=>setLabel(e.target.value)} aria-label="Structure name"/>{label.trim()!==s.label&&<button className="btn primary" disabled={saving||!label.trim()}>Save</button>}</form>}
+  {error&&<p className="det-error">{error}</p>}
+  {fit.note&&<div className="notice"><AlertTriangle size={15}/>{fit.note}</div>}
+  {fit.status!=='failed'&&<>
+   <div className="info"><small>Height</small><b>{m2(p.height)}</b></div>
+   {p.shaft&&<div className="info"><small>Shaft Ø base → top</small><b>{mm(p.shaft.d_base)} → {mm(p.shaft.d_top)}</b></div>}
+   {lean&&<div className="info"><small>Lean</small><b>{lean.mm_per_m.toFixed(1)} mm/m toward {compass(lean.direction_deg)} ({Math.round(lean.direction_deg)}°){lean.uncertain?' · uncertain':''}</b></div>}
+   {p.shroud&&<div className="info"><small>Shroud</small><b>{p.shroud.z0.toFixed(2)}–{(p.shroud.z1??0).toFixed(2)} m, Ø{p.shroud.d.toFixed(2)} m</b></div>}
+   <div className="info"><small>Collars</small><b>{p.collars?.length?p.collars.map(c=>`${c.z0.toFixed(2)} m`).join(', '):'none'}</b></div>
+   <div className="info"><small>Equipment / brackets</small><b>{p.attachments?.length?p.attachments.map(a=>`${a.z0.toFixed(1)}–${a.z1.toFixed(1)} m`).join(', '):'none'}</b></div>
+   <div className="info"><small>Pegs / cables</small><b>{p.runs?.length?p.runs.map(r=>`${compass(r.bearing)} ${r.z0.toFixed(1)}–${r.z1.toFixed(1)} m`).join(', '):'none'}</b></div>
+   {p.shaft&&p.coverage&&<div className="info"><small>Fit quality</small><b>{p.shaft.rms_mm} mm RMS · {p.coverage.seen_around_pct}% seen all round</b></div>}
+   <div className="info"><small>Position (E, N)</small><b>{s.easting.toFixed(2)}, {s.northing.toFixed(2)}</b></div>
+  </>}
+  <h4 className="det-sub">{previous?`Changes since ${previous.inspection_label} (${new Date(previous.date).toLocaleDateString()})`:'Changes'}</h4>
+  {!previous&&<p className="muted">{view.previous_reason||'Nothing to compare with.'}</p>}
+  {previous&&view.previous_reason&&<p className="muted">{view.previous_reason}</p>}
+  {previous&&!changes.length&&<p className="muted">No change beyond what the measurement can tell apart.</p>}
+  {changes.length>0&&<table className="structure-changes"><thead><tr><th>Item</th><th>Before</th><th>Now</th><th>Change</th></tr></thead><tbody>
+   {changes.map((c,i)=><tr key={i}><td><i style={{background:kindColour(c.kind)}}/>{ITEM[c.item]||c.item}<small>{c.kind==='not_comparable'?'not comparable: uncertain in a survey':c.kind==='changed'?`counts ${threshold(c)}`:c.kind}</small></td>
+    <td>{c.kind==='added'||c.kind==='not_comparable'?'—':value(c,c.previous)}</td><td>{c.kind==='removed'||c.kind==='not_comparable'?'—':value(c,c.current)}</td><td>{delta(c)}</td></tr>)}
+  </tbody></table>}
+ </>;
+}

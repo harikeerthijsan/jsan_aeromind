@@ -9,3 +9,13 @@
 .twin-placing.idle{background:#fff8ea;color:#966d28;font-weight:600}
 .twin-spinner{width:12px;height:12px;border:2px solid #b9d4ea;border-top-color:#1769aa;border-radius:50%;animation:twin-spin .8s linear infinite}
 @keyframes twin-spin{to{transform:rotate(360deg)}}
+/* Digital Twin: structures fitted in a LiDAR model, and what changed since the previous survey (StructurePanel.tsx) */
+.twin-structures-section .tree-asset{position:relative}
+.structure-change-count{margin-left:auto;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#f59e0b;color:#fff;font-size:9px;font-weight:800;display:grid;place-items:center}
+.structure-missing{opacity:.7}
+.structure-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.structure-actions .btn{padding:7px 9px;font-size:10px}
+.structure-close{margin-left:4px;border:0;background:none;color:#7b8d9b;padding:2px;display:grid;place-items:center}
+.structure-rename{display:flex;gap:6px;margin-bottom:10px}.structure-rename input{flex:1;min-width:0;font-size:14px;font-weight:700;color:#1e2e43;border:1px solid transparent;border-radius:6px;padding:4px 6px;background:transparent}
+.structure-rename input:hover,.structure-rename input:focus{border-color:#d9e3ec;background:#fff;outline:0}.structure-rename .btn{padding:6px 10px}
+table.structure-changes{font-size:10.5px;margin-top:6px}table.structure-changes th{padding:7px 5px}table.structure-changes td{padding:7px 5px;vertical-align:top}
+table.structure-changes td:first-child i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}table.structure-changes td small{font-size:9px;margin-top:2px}
