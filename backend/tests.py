@@ -1768,3 +1768,39 @@ def test_structure_fit_ignores_vegetation():
     bushy = sf.fit(*_pole_cloud(np.random.default_rng(6), bush=True), seeds=[(0, 0)])[0]['params']
     assert not bushy['attachments'] and not bushy['runs'] and not bushy['collars']
     assert abs(bushy['shaft']['d_base'] - clean['shaft']['d_base']) < .01
+
+def _lattice_cloud(rng, centre=(0., 0.)):
+    """Three thin legs closing in from a 3 m triangle at the ground to 1 m at 15 m: not a monopole."""
+    import numpy as np
+    parts = []
+    for k in range(3):
+        a = np.radians(90 + 120 * k); u = np.array([np.cos(a), np.sin(a)]); z = rng.uniform(0, 15, 20000)
+        r = 1.73 + (0.58 - 1.73) * z / 15; th = rng.uniform(0, 2 * np.pi, len(z))
+        parts.append(np.c_[np.asarray(centre) + np.outer(r, u) + .05 * np.c_[np.cos(th), np.sin(th)], z])
+    n = 25000; rr = 6 * np.sqrt(rng.uniform(0, 1, n)); th = rng.uniform(0, 2 * np.pi, n)
+    parts.append(np.c_[np.asarray(centre) + np.c_[rr * np.cos(th), rr * np.sin(th)], np.zeros(n)])
+    P = np.vstack(parts) + rng.normal(0, .007, (sum(len(p) for p in parts), 3)); return P, np.full((len(P), 3), 150, np.uint8)
+
+def test_structure_fit_half_scanned_is_partial():
+    """Seen from one side only: still measured, but flagged, and its lean is not trusted."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    r = sf.fit(*_pole_cloud(np.random.default_rng(7), scanned_deg=150), seeds=[(0, 0)])[0]
+    assert r['status'] == 'partial' and r['params']['lean']['uncertain'] and r['note']
+    assert abs(r['params']['shaft']['d_base'] - .64) < .03
+
+def test_structure_fit_rejects_non_monopole():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    out = sf.fit(*_lattice_cloud(np.random.default_rng(8)), seeds=[(0, 0)])
+    assert len(out) == 1 and out[0]['status'] == 'failed' and 'not a monopole' in out[0]['note']
+
+def test_structure_fit_finds_poles_without_seeds():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    rng = np.random.default_rng(9); a = _pole_cloud(rng); b = _pole_cloud(rng, centre=(15., 4.), shroud=None, height=11.)
+    out = sorted(sf.fit(np.vstack([a[0], b[0]]), np.vstack([a[1], b[1]])), key=lambda r: r['xy'][0])
+    assert len(out) == 2 and np.hypot(*out[0]['xy']) < .1 and np.hypot(out[1]['xy'][0] - 15, out[1]['xy'][1] - 4) < .1
+    assert abs(out[1]['params']['height'] - 11.) < .05
+    n = 20000; G = np.c_[rng.uniform(-10, 10, (n, 2)), rng.normal(0, .007, n)]  # ground only
+    assert sf.fit(G, np.full((n, 3), 120, np.uint8)) == []

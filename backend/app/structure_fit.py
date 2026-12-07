@@ -23,6 +23,9 @@ WELL_SEEN_COVER = 0.6           # ... seen from at least this share of the way a
 TAPER_OUTLIER_M = 0.02
 SHROUD_FROM_M, SHROUD_R, SHROUD_MIN_M = 10.0, 0.5, 0.5   # head enclosure: wider than 0.5 m for at least 0.5 m
 GREEN_MARGIN = 8                # foliage: green channel above red and blue by more than this
+MIN_D_M, MAX_LEAN_MM_M = 0.15, 30.0   # thinner, or leaning more, is not a monopole (a lattice leg, a branch)
+FAILED_BELOW, PARTIAL_BELOW, LEAN_SEEN = 0.3, 0.5, 0.7   # shares of the shaft's heights: measured / seen all round
+FIND_CELL_M, FIND_MIN_M, FIND_MERGE_M = 0.25, 6.0, 1.5   # finding poles without seeds: tall narrow columns of points
 CELL_DEG, CELL_M = 3.0, 0.03    # unrolled surface cells for attachments
 OFF_MIN_M, OFF_MAX_M = 0.035, 0.6   # off the fitted surface: more than the noise, less than a neighbouring tree
 RUN_MIN_M = 3.0                 # pegs / cable: one bearing over at least this height
@@ -73,13 +76,32 @@ def _bearing(v):
 
 
 def fit(points, colors, seeds=None):
-    """Fit every structure in the cloud. seeds: base positions (local xy) to fit; None = find them."""
+    """Fit every structure in the cloud. seeds: base positions (local xy) to fit, each reported even when it is not a
+    monopole (status 'failed'); None = find them, and keep only what fits (a tree trunk is not reported)."""
     points = np.asarray(points, float); colors = np.asarray(colors)
     keep = ~_foliage(colors); P = points[keep]
-    out = []
-    for xy in (seeds or []):
+    found = seeds is None; out = []
+    for xy in (_find(P) if found else seeds):
         r = fit_one(points, P, np.asarray(xy, float))
-        if r: out.append(r)
+        if r and not (found and r['status'] == 'failed'): out.append(r)
+    return out
+
+
+def _find(P):
+    """Base positions of pole-like columns: 0.25 m cells holding points over at least FIND_MIN_M of height."""
+    from scipy import ndimage
+    if len(P) == 0: return []
+    k = np.floor(P / FIND_CELL_M).astype(np.int64); k -= k.min(0); n = k.max(0) + 1
+    vox = np.unique((k[:, 0] * n[1] + k[:, 1]) * n[2] + k[:, 2]); cells, counts = np.unique(vox // n[2], return_counts=True)
+    tall = counts * FIND_CELL_M >= FIND_MIN_M
+    if not tall.any(): return []
+    img = np.zeros((n[0], n[1]), float); img[cells[tall] // n[1], cells[tall] % n[1]] = counts[tall]
+    lab, m = ndimage.label(img > 0, np.ones((3, 3)))
+    origin = np.floor(P[:, :2].min(0) / FIND_CELL_M) * FIND_CELL_M; ids = range(1, m + 1)
+    pts = [(np.array(c) + .5) * FIND_CELL_M + origin for c in ndimage.center_of_mass(img, lab, ids)]
+    weight = ndimage.sum(img, lab, ids); out = []
+    for i in np.argsort(-np.asarray(weight)):  # strongest first; weaker columns close to it are the same structure
+        if all(np.hypot(*(pts[i] - q)) > FIND_MERGE_M for q in out): out.append(pts[i])
     return out
 
 
@@ -108,24 +130,32 @@ def fit_one(all_points, P, xy):
     shaft_top = shroud['z0'] if shroud else top
     usable = [s for s in slices if 'r' in s and s['frac'] >= USABLE_FRAC and s['cover'] >= USABLE_COVER
               and np.hypot(*(s['c'] - ctr)) < USABLE_OFFSET_M and s['z'] < shaft_top - .3 and s['z'] > 1.0 and s['r'] < SHROUD_R]
-    if len(usable) < 5: return None
+    shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
+    def failed(why):
+        return {'xy': [round(float(ctr[0]), 4), round(float(ctr[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'unknown', 'status': 'failed',
+                'note': f'not a monopole (lattice not supported yet): {why}', 'params': {'height': round(top, 3)}, 'geometry': []}
+    if len(usable) < 5 or len(usable) < FAILED_BELOW * len(shaft_slices): return failed('no round shaft along its height')
     zs = np.array([s['z'] for s in usable]); rs = np.array([s['r'] for s in usable]); cs = np.array([s['c'] for s in usable])
     slope, c0 = np.polyfit(zs, cs, 1)          # axis: centre(z) = c0 + slope * z
     p = np.polyfit(zs, rs, 1); res = rs - np.polyval(p, zs); k = np.abs(res) < TAPER_OUTLIER_M
     if k.sum() >= 5: p = np.polyfit(zs[k], rs[k], 1); res = rs[k] - np.polyval(p, zs[k])
+    d_base, lean = 2 * float(np.polyval(p, 0)), float(np.hypot(*slope)) * 1000
+    if d_base < MIN_D_M: return failed(f'its shaft is only {d_base * 1000:.0f} mm across')
+    if lean > MAX_LEAN_MM_M: return failed(f'its axis leans {lean:.0f} mm/m')
     collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top)
-    shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
     well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
-    seen = len(well) / max(len(shaft_slices), 1)
+    seen = len(well) / max(len(shaft_slices), 1); notes = []
+    if seen < PARTIAL_BELOW: notes.append(f'only {seen:.0%} of its heights were seen from at least {WELL_SEEN_COVER:.0%} of the way round')
+    if seen < LEAN_SEEN: notes.append('lean uncertain')
     params = {'height': round(top, 3),
-              'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(2 * float(np.polyval(p, 0)), 4),
+              'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(d_base, 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
-              'lean': {'mm_per_m': round(float(np.hypot(*slope)) * 1000, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < .7)},
+              'lean': {'mm_per_m': round(lean, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < LEAN_SEEN)},
               'shroud': shroud, 'collars': collars, 'attachments': boxes, 'runs': runs,
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
-            'status': 'ok', 'note': None, 'params': params, 'geometry': []}
+            'status': 'partial' if seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params, 'geometry': []}
 
 
 def _attachments(Q, z, c0, slope, taper, shaft_top):
