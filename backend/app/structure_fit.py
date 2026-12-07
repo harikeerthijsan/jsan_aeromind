@@ -1,0 +1,134 @@
+"""Parametric CAD models of monopoles fitted to a LiDAR point cloud, for change tracking between surveys.
+
+Worker side only (numpy + scipy, no database): the Railway server has no scipy, so only app/tasks.py imports this.
+fit(points, colors, seeds) -> one result per structure, in the cloud's local metres:
+    {'xy', 'ground_z', 'kind', 'status', 'note', 'params', 'geometry'}
+params are the tracked values (heights above the ground at the base); geometry the members the viewer draws.
+The method slices the pole every 10 cm and fits a circle to each slice (RANSAC), then a line through the circle
+centres (lean) and through their radii (taper); a shroud is where the outline widens past SHROUD_R for good.
+"""
+import numpy as np
+
+FITTER_VERSION = 'monopole-1'   # bump whenever results can change: comparisons only use fits of one version
+
+NEAR_M = 6.0                    # ground level from the points within this distance of the base
+SLICE_M = 0.10                  # slice height
+SEARCH_M = 1.2                  # points this close to the axis belong to the structure
+SLICE_MAX_POINTS = 3000         # RANSAC on a subsample of crowded slices (deterministic)
+RANSAC_HYPOTHESES = 200
+CIRCLE_TOL_M = 0.015            # inlier band around a fitted circle (the LiDAR's noise is ~7 mm)
+R_MIN, R_MAX = 0.04, 0.8
+USABLE_FRAC, USABLE_COVER, USABLE_OFFSET_M = 0.3, 0.25, 0.08   # a slice that measures the shaft
+WELL_SEEN_COVER = 0.6           # ... seen from at least this share of the way around
+TAPER_OUTLIER_M = 0.02
+SHROUD_FROM_M, SHROUD_R = 10.0, 0.5
+GREEN_MARGIN = 8                # foliage: green channel above red and blue by more than this
+
+
+def _foliage(colors):
+    c = colors.astype(int); return (c[:, 1] > c[:, 0] + GREEN_MARGIN) & (c[:, 1] > c[:, 2] + GREEN_MARGIN)
+
+
+def _kasa(xy):
+    """Algebraic least-squares circle: centre, radius."""
+    A = np.c_[2 * xy, np.ones(len(xy))]; b = (xy ** 2).sum(1); c, *_ = np.linalg.lstsq(A, b, rcond=None)
+    return c[:2], float(np.sqrt(max(c[2] + c[:2] @ c[:2], 0.0)))
+
+
+def circle(xy, rng, tol=CIRCLE_TOL_M, r_min=R_MIN, r_max=R_MAX):
+    """RANSAC circle on 2D points -> {'c', 'r', 'frac', 'rms', 'cover'} or None.
+    cover = share of 10-degree sectors that hold inliers (how much of the circle was seen)."""
+    n = len(xy)
+    if n < 20: return None
+    if n > SLICE_MAX_POINTS: xy = xy[rng.choice(n, SLICE_MAX_POINTS, replace=False)]; n = SLICE_MAX_POINTS
+    t = xy[rng.integers(0, n, (RANSAC_HYPOTHESES, 3))]; a, b, c = t[:, 0], t[:, 1], t[:, 2]
+    d = 2 * (a[:, 0] * (b[:, 1] - c[:, 1]) + b[:, 0] * (c[:, 1] - a[:, 1]) + c[:, 0] * (a[:, 1] - b[:, 1]))
+    ok = np.abs(d) > 1e-12; d = np.where(ok, d, 1.0); sa, sb, sc = (a ** 2).sum(1), (b ** 2).sum(1), (c ** 2).sum(1)
+    ux = (sa * (b[:, 1] - c[:, 1]) + sb * (c[:, 1] - a[:, 1]) + sc * (a[:, 1] - b[:, 1])) / d
+    uy = (sa * (c[:, 0] - b[:, 0]) + sb * (a[:, 0] - c[:, 0]) + sc * (b[:, 0] - a[:, 0])) / d
+    u = np.c_[ux, uy]; r = np.linalg.norm(a - u, axis=1); ok &= (r > r_min) & (r < r_max)
+    if not ok.any(): return None
+    u, r = u[ok], r[ok]
+    score = (np.abs(np.linalg.norm(xy[None, :, :] - u[:, None, :], axis=2) - r[:, None]) < tol).sum(1)
+    k = int(np.argmax(score)); cen, rad = u[k], r[k]
+    for _ in range(2):  # refine on the inliers
+        inl = np.abs(np.linalg.norm(xy - cen, axis=1) - rad) < tol
+        if inl.sum() < 10: return None
+        cen, rad = _kasa(xy[inl])
+    if not r_min < rad < r_max: return None
+    inl = np.abs(np.linalg.norm(xy - cen, axis=1) - rad) < tol; res = np.linalg.norm(xy[inl] - cen, axis=1) - rad
+    ang = np.arctan2(xy[inl, 1] - cen[1], xy[inl, 0] - cen[0])
+    cover = len(np.unique(((ang + np.pi) / (2 * np.pi) * 36).astype(int) % 36)) / 36
+    return {'c': cen, 'r': float(rad), 'frac': float(inl.mean()), 'rms': float(np.sqrt((res ** 2).mean())), 'cover': float(cover)}
+
+
+def _bearing(v):
+    """Compass bearing of a horizontal vector: 0 = grid north (+y), 90 = east (+x)."""
+    return float(np.degrees(np.arctan2(v[0], v[1])) % 360)
+
+
+def fit(points, colors, seeds=None):
+    """Fit every structure in the cloud. seeds: base positions (local xy) to fit; None = find them."""
+    points = np.asarray(points, float); colors = np.asarray(colors)
+    keep = ~_foliage(colors); P = points[keep]
+    out = []
+    for xy in (seeds or []):
+        r = fit_one(points, P, np.asarray(xy, float))
+        if r: out.append(r)
+    return out
+
+
+def fit_one(all_points, P, xy):
+    """One monopole near xy. all_points (with foliage) give the ground; P (foliage removed) the structure."""
+    rng = np.random.default_rng(0)
+    near = np.linalg.norm(all_points[:, :2] - xy, axis=1) < NEAR_M
+    if near.sum() < 100: return None
+    zn = all_points[near, 2]; low = float(np.percentile(zn, 2))
+    ground = float(np.median(zn[zn <= low + .15]))  # the ground layer itself, not its lowest noise
+    Q = P[np.linalg.norm(P[:, :2] - xy, axis=1) < SEARCH_M + 0.5]; z = Q[:, 2] - ground
+    if len(Q) < 200: return None
+    zmax = float(np.percentile(z, 99.9))
+    # axis guess: the middle of the pole, below any head equipment
+    band = (z > .35 * zmax) & (z < .6 * zmax)
+    g = circle(Q[band, :2], rng, tol=.03) if band.sum() >= 20 else None
+    ctr = g['c'] if g else xy
+    Q = Q[np.linalg.norm(Q[:, :2] - ctr, axis=1) < SEARCH_M]; z = Q[:, 2] - ground
+    top = float(np.percentile(z[np.linalg.norm(Q[:, :2] - ctr, axis=1) < 1.0], 99.95))
+    slices = []
+    for z0 in np.arange(0, top, SLICE_M):
+        m = (z >= z0) & (z < z0 + SLICE_M)
+        f = circle(Q[m, :2], rng) if m.sum() >= 20 else None
+        slices.append({'z': float(z0 + SLICE_M / 2), 'n': int(m.sum()), **({k: f[k] for k in ('r', 'frac', 'rms', 'cover')} | {'c': f['c']} if f else {})})
+    shroud = _shroud(slices, Q, z, ctr)
+    shaft_top = shroud['z0'] if shroud else top
+    usable = [s for s in slices if 'r' in s and s['frac'] >= USABLE_FRAC and s['cover'] >= USABLE_COVER
+              and np.hypot(*(s['c'] - ctr)) < USABLE_OFFSET_M and s['z'] < shaft_top - .3 and s['z'] > 1.0 and s['r'] < SHROUD_R]
+    if len(usable) < 5: return None
+    zs = np.array([s['z'] for s in usable]); rs = np.array([s['r'] for s in usable]); cs = np.array([s['c'] for s in usable])
+    slope, c0 = np.polyfit(zs, cs, 1)          # axis: centre(z) = c0 + slope * z
+    p = np.polyfit(zs, rs, 1); res = rs - np.polyval(p, zs); k = np.abs(res) < TAPER_OUTLIER_M
+    if k.sum() >= 5: p = np.polyfit(zs[k], rs[k], 1); res = rs[k] - np.polyval(p, zs[k])
+    shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
+    well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
+    seen = len(well) / max(len(shaft_slices), 1)
+    params = {'height': round(top, 3),
+              'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(2 * float(np.polyval(p, 0)), 4),
+                        'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
+              'lean': {'mm_per_m': round(float(np.hypot(*slope)) * 1000, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < .7)},
+              'shroud': shroud, 'collars': [], 'attachments': [], 'runs': [],
+              'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
+    base = c0  # axis at the ground
+    return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
+            'status': 'ok', 'note': None, 'params': params, 'geometry': []}
+
+
+def _shroud(slices, Q, z, ctr):
+    """Head enclosure: the first height above SHROUD_FROM_M where the outline is wider than SHROUD_R."""
+    for s in slices:
+        if s['z'] > SHROUD_FROM_M and s.get('r', 0) > SHROUD_R:
+            z0 = s['z'] - SLICE_M / 2
+            rs = [t['r'] for t in slices if t['z'] >= z0 and t.get('r', 0) > SHROUD_R]
+            d = np.linalg.norm(Q[:, :2] - ctr, axis=1); body = (z >= z0) & (d > .3) & (d < 1.0)
+            return {'z0': round(z0, 3), 'z1': round(float(np.percentile(z[body], 99.5)), 3) if body.sum() > 20 else None,
+                    'd': round(2 * float(np.median(rs)), 3)}
+    return None

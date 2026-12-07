@@ -1671,3 +1671,61 @@ def test_antennas_on_a_mast_head_are_boxed_on_their_panels():
     assert all(abs(c['size_h'] - 1.6) < .2 and c['box_method'] == 'dense' and c['detection_ids'] == [0, 1, 2, 3] for c in ants)
     V2 = np.vstack(lobes)  # no pole under them: left as placed
     assert len([c for c in R._fit_antenna_heads(piled, V2, to_view, s) if c['class_name'] == 'sector_antenna']) == 4
+
+# ---------- structure fitter (worker side): synthetic LiDAR monopoles ----------
+def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shroud=(12.1, 15.2, 1.18), neck=None, collar=None,
+                box=None, pegs_at=None, cable_at=None, scanned_deg=360, bush=False, centre=(0., 0.), noise=.007, density=4000):
+    """LiDAR-like monopole on flat ground: points on a leaning tapered shaft (+ the parts asked for) -> (points Nx3, colors Nx3).
+    shroud=(z0, z1, diameter); neck=(z0, z1, diameter); collar=(z, projection); box=(z0, z1, angle0, angle1, depth) with
+    angles in degrees counter-clockwise from east; pegs_at=(angle, z0, z1, spacing); cable_at=(angle, z0, z1)."""
+    import numpy as np
+    np_ = np; c0 = np_.asarray(centre, float); s = np_.asarray(lean, float); top_shaft = shroud[0] if shroud else height
+    rad = lambda z: (d_base + (d_top - d_base) * z / top_shaft) / 2
+    arc = lambda n: np_.radians(rng.uniform(0, scanned_deg, n))
+    def ring_pts(z, r, th): return np_.c_[c0 + np_.outer(z, s) + np_.c_[r * np_.cos(th), r * np_.sin(th)], z]
+    def tube(z0, z1, r_of, n=None):
+        n = n or int(density * np_.pi * 2 * np_.mean(r_of(np_.array([z0, z1]))) * (z1 - z0)); z = rng.uniform(z0, z1, n); return ring_pts(z, r_of(z), arc(n))
+    def cap(z, r):
+        n = int(density * np_.pi * r * r); rr = r * np_.sqrt(rng.uniform(0, 1, n)); return ring_pts(np_.full(n, z), rr, arc(n))
+    parts = [tube(0, top_shaft, rad)]
+    if shroud: parts += [tube(shroud[0], shroud[1], lambda z: np_.full_like(z, shroud[2] / 2)), cap(shroud[1], shroud[2] / 2)]
+    else: parts.append(cap(height, rad(height)))
+    if neck: parts.append(tube(neck[0], neck[1], lambda z: np_.full_like(z, neck[2] / 2)))
+    if collar:
+        z, p = collar; parts += [tube(z, z + .12, lambda zz: rad(zz) + p), cap(z + .12, rad(z) + p)]
+    if box:
+        z0, z1, a0, a1, depth = box; span = (a1 - a0) % 360; n = int(density * 2.0 * (z1 - z0))
+        th = np_.radians(a0 + rng.uniform(0, span, n)); z = rng.uniform(z0, z1, n); parts.append(ring_pts(z, rad(z) + depth, th))
+        for a in (a0, a0 + span):  # end faces
+            m = int(density * depth * (z1 - z0)); z = rng.uniform(z0, z1, m); parts.append(ring_pts(z, rad(z) + rng.uniform(0, depth, m), np_.full(m, np_.radians(a))))
+    if pegs_at:
+        a, z0, z1, step = pegs_at
+        for z in np_.arange(z0, z1, step):
+            zz = np_.full(60, z) + rng.normal(0, .01, 60); parts.append(ring_pts(zz, rad(zz) + rng.uniform(0, .15, 60), np_.full(60, np_.radians(a)) + rng.normal(0, .01, 60)))
+    if cable_at:
+        a, z0, z1 = cable_at; n = int(4000 * (z1 - z0)); z = rng.uniform(z0, z1, n)
+        parts.append(ring_pts(z, rad(z) + .10 + rng.normal(0, .015, n), np_.full(n, np_.radians(a)) + rng.normal(0, .03, n)))
+    P = np_.vstack(parts); P += rng.normal(0, noise, P.shape); C = np_.full((len(P), 3), 150, np_.uint8)
+    n = 25000; r = 6 * np_.sqrt(rng.uniform(0, 1, n)); th = rng.uniform(0, 2 * np_.pi, n)  # ground disc
+    G = np_.c_[c0 + np_.c_[r * np_.cos(th), r * np_.sin(th)], rng.normal(0, noise, n)]; P = np_.vstack([P, G]); C = np_.vstack([C, np_.full((n, 3), 120, np_.uint8)])
+    if bush:
+        n = 20000; B = np_.c_[c0 + [.8, .2] + rng.normal(0, .35, (n, 2)), rng.uniform(.5, 3, n)]
+        P = np_.vstack([P, B]); C = np_.vstack([C, np_.tile(np_.array([60, 140, 50], np_.uint8), (n, 1))])
+    return P, C
+
+def test_structure_fit_measures_a_monopole():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(0))
+    out = sf.fit(P, C, seeds=[(0, 0)]); assert len(out) == 1
+    r = out[0]; p = r['params']
+    assert r['status'] == 'ok' and abs(p['height'] - 15.2) < .03
+    assert abs(p['shaft']['d_base'] - .64) < .01 and abs(p['shaft']['d_top'] - .41) < .01
+    assert abs(p['lean']['mm_per_m'] - 4.0) < 1.0 and abs(p['lean']['direction_deg'] - 90) < 10 and not p['lean']['uncertain']
+    assert np.hypot(*np.subtract(r['xy'], (0, 0))) < .02 and abs(r['ground_z']) < .03
+
+def test_structure_fit_is_deterministic():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(1))
+    assert sf.fit(P, C, seeds=[(0, 0)])[0]['params'] == sf.fit(P, C, seeds=[(0, 0)])[0]['params']
