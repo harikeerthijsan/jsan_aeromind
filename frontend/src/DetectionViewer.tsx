@@ -7,7 +7,7 @@ export default function DetectionViewer({inspections,jobs,onChanged}:{inspection
  const inspection=inspections.find(i=>i.id===inspectionId)||inspections[0];const insJobs=jobs.filter(j=>j.inspection_id===inspection?.id),job=insJobs.find(j=>['queued','running'].includes(j.status))||insJobs[0];// a running job first, else the newest
  // jobs arrive newest-first
  const {media,detections,reviews,classes,vendors,error,setError,saved}=useReviewData(inspection?.id,insJobs.map(j=>`${j.id}:${j.status}`).join());
- useEffect(()=>{request<DetectorInfo>('/api/v1/detector').then(d=>{setDetector(d);setMinConf(d.conf)}).catch(()=>setDetector(null))},[]);
+ useEffect(()=>{request<DetectorInfo>('/api/v1/detector').then(d=>{setDetector(d);setMinConf(d.conf??0.25)}).catch(()=>setDetector(null))},[]);
  const ordered=orderMedia(media),top=ordered.filter(m=>m.parent_media_id==null),framesOf=(id:number)=>ordered.filter(k=>k.parent_media_id===id);
  const current=ordered.find(m=>m.id===mediaId)||ordered[0];
  const forMedia=detections.filter(d=>d.media_id===current?.id),passing=forMedia.filter(d=>d.confidence>=minConf),visible=passing.filter(d=>!hidden.has(d.class_name)),jobId=forMedia[0]?.job_id??null;// each file shows its own latest run

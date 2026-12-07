@@ -248,7 +248,8 @@ def health():
             'storage':'bucket' if storage.enabled() else 'local'}
 @app.get('/api/v1/detector')
 def detector_info():
-    if gpu.REMOTE:d=dict(detector_state());d.setdefault('loaded',False);return d
+    if gpu.REMOTE:  # worker offline: no capabilities reported, so fill in this server's defaults (the UI reads conf)
+        d=dict(detector_state());d.setdefault('loaded',False);d.setdefault('conf',detector.CONF);d.setdefault('imgsz',detector.IMGSZ);return d
     return detector.info(load=True)
 @app.get('/api/v1/dashboard')
 def dashboard(db:Session=Depends(get_db)):
