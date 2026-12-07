@@ -21,7 +21,7 @@ R_MIN, R_MAX = 0.04, 0.8
 USABLE_FRAC, USABLE_COVER, USABLE_OFFSET_M = 0.3, 0.25, 0.08   # a slice that measures the shaft
 WELL_SEEN_COVER = 0.6           # ... seen from at least this share of the way around
 TAPER_OUTLIER_M = 0.02
-SHROUD_FROM_M, SHROUD_R = 10.0, 0.5
+SHROUD_FROM_M, SHROUD_R, SHROUD_MIN_M = 10.0, 0.5, 0.5   # head enclosure: wider than 0.5 m for at least 0.5 m
 GREEN_MARGIN = 8                # foliage: green channel above red and blue by more than this
 
 
@@ -123,12 +123,19 @@ def fit_one(all_points, P, xy):
 
 
 def _shroud(slices, Q, z, ctr):
-    """Head enclosure: the first height above SHROUD_FROM_M where the outline is wider than SHROUD_R."""
-    for s in slices:
-        if s['z'] > SHROUD_FROM_M and s.get('r', 0) > SHROUD_R:
-            z0 = s['z'] - SLICE_M / 2
-            rs = [t['r'] for t in slices if t['z'] >= z0 and t.get('r', 0) > SHROUD_R]
-            d = np.linalg.norm(Q[:, :2] - ctr, axis=1); body = (z >= z0) & (d > .3) & (d < 1.0)
-            return {'z0': round(z0, 3), 'z1': round(float(np.percentile(z[body], 99.5)), 3) if body.sum() > 20 else None,
-                    'd': round(2 * float(np.median(rs)), 3)}
-    return None
+    """Head enclosure: the highest stretch where the outline is wider than SHROUD_R (above SHROUD_FROM_M), at least
+    SHROUD_MIN_M tall. A widening lower down with a narrow stretch above it (a neck or flange, like pole A's at
+    TWR-001) is not the shroud; a thin lightning rod on top does not hide it."""
+    wide = np.array([s['z'] > SHROUD_FROM_M and s.get('r', 0) > SHROUD_R for s in slices])
+    if len(wide) >= 3:  # one narrow or empty slice inside the head does not break it
+        wide = wide | (np.r_[False, wide[:-1]] & np.r_[wide[1:], False])
+    hits = np.flatnonzero(wide)
+    if not len(hits): return None
+    i = hits[-1]
+    while i > 0 and wide[i - 1]: i -= 1
+    if (hits[-1] - i + 1) * SLICE_M < SHROUD_MIN_M: return None
+    z0 = slices[i]['z'] - SLICE_M / 2
+    rs = [t['r'] for t in slices[i:] if t.get('r', 0) > SHROUD_R]
+    d = np.linalg.norm(Q[:, :2] - ctr, axis=1); body = (z >= z0) & (d > .3) & (d < 1.0)
+    return {'z0': round(z0, 3), 'z1': round(float(np.percentile(z[body], 99.5)), 3) if body.sum() > 20 else None,
+            'd': round(2 * float(np.median(rs)), 3)}

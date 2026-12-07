@@ -1674,10 +1674,11 @@ def test_antennas_on_a_mast_head_are_boxed_on_their_panels():
 
 # ---------- structure fitter (worker side): synthetic LiDAR monopoles ----------
 def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shroud=(12.1, 15.2, 1.18), neck=None, collar=None,
-                box=None, pegs_at=None, cable_at=None, scanned_deg=360, bush=False, centre=(0., 0.), noise=.007, density=4000):
+                box=None, pegs_at=None, cable_at=None, finial=None, scanned_deg=360, bush=False, centre=(0., 0.), noise=.007, density=4000):
     """LiDAR-like monopole on flat ground: points on a leaning tapered shaft (+ the parts asked for) -> (points Nx3, colors Nx3).
     shroud=(z0, z1, diameter); neck=(z0, z1, diameter); collar=(z, projection); box=(z0, z1, angle0, angle1, depth) with
-    angles in degrees counter-clockwise from east; pegs_at=(angle, z0, z1, spacing); cable_at=(angle, z0, z1)."""
+    angles in degrees counter-clockwise from east; pegs_at=(angle, z0, z1, spacing); cable_at=(angle, z0, z1);
+    finial = top of a thin rod on the head."""
     import numpy as np
     np_ = np; c0 = np_.asarray(centre, float); s = np_.asarray(lean, float); top_shaft = shroud[0] if shroud else height
     rad = lambda z: (d_base + (d_top - d_base) * z / top_shaft) / 2
@@ -1691,6 +1692,7 @@ def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shr
     if shroud: parts += [tube(shroud[0], shroud[1], lambda z: np_.full_like(z, shroud[2] / 2)), cap(shroud[1], shroud[2] / 2)]
     else: parts.append(cap(height, rad(height)))
     if neck: parts.append(tube(neck[0], neck[1], lambda z: np_.full_like(z, neck[2] / 2)))
+    if finial: parts.append(tube(height, finial, lambda z: np_.full_like(z, .03), n=3000))
     if collar:
         z, p = collar; parts += [tube(z, z + .12, lambda zz: rad(zz) + p), cap(z + .12, rad(z) + p)]
     if box:
@@ -1729,3 +1731,17 @@ def test_structure_fit_is_deterministic():
     from app import structure_fit as sf
     P, C = _pole_cloud(np.random.default_rng(1))
     assert sf.fit(P, C, seeds=[(0, 0)])[0]['params'] == sf.fit(P, C, seeds=[(0, 0)])[0]['params']
+
+def test_structure_fit_shroud_and_neck():
+    """A short widening under the head (pole A's neck at TWR-001) is not the shroud; the shroud is where it stays wide."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(2), height=15.6, neck=(11.9, 12.4, 1.04), shroud=(13.5, 15.6, 1.25))
+    p = sf.fit(P, C, seeds=[(0, 0)])[0]['params']
+    assert abs(p['shroud']['z0'] - 13.5) < .15 and abs(p['shroud']['d'] - 1.25) < .05 and abs(p['shroud']['z1'] - 15.6) < .05
+    P, C = _pole_cloud(np.random.default_rng(4), shroud=(12.1, 15.2, 1.18), finial=15.8)  # lightning rod on top
+    p = sf.fit(P, C, seeds=[(0, 0)])[0]['params']
+    assert abs(p['shroud']['z0'] - 12.1) < .15 and abs(p['shroud']['z1'] - 15.2) < .05 and abs(p['height'] - 15.8) < .05
+    P, C = _pole_cloud(np.random.default_rng(3), height=12.0, shroud=None)
+    p = sf.fit(P, C, seeds=[(0, 0)])[0]['params']
+    assert p['shroud'] is None and abs(p['height'] - 12.0) < .03 and abs(p['shaft']['z1'] - p['height']) < .01
