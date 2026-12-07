@@ -1745,3 +1745,26 @@ def test_structure_fit_shroud_and_neck():
     P, C = _pole_cloud(np.random.default_rng(3), height=12.0, shroud=None)
     p = sf.fit(P, C, seeds=[(0, 0)])[0]['params']
     assert p['shroud'] is None and abs(p['height'] - 12.0) < .03 and abs(p['shaft']['z1'] - p['height']) < .01
+
+def test_structure_fit_attachments():
+    """What sticks out of the shaft: a collar all round, a box (here across north, where bearings wrap), climbing pegs and
+    a cable. Bearings are compass bearings (0 = north, clockwise); the helper takes maths angles (0 = east, anticlockwise)."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(5), collar=(11.0, .22), box=(6.4, 7.2, 60, 120, .36), pegs_at=(260, .5, 10.5, .30), cable_at=(105, 2.9, 10.5))
+    p = sf.fit(P, C, seeds=[(0, 0)])[0]['params']
+    assert len(p['collars']) == 1 and abs(p['collars'][0]['z0'] - 11.0) < .1 and abs(p['collars'][0]['projection'] - .22) < .04
+    assert len(p['attachments']) == 1; b = p['attachments'][0]
+    assert abs(b['z0'] - 6.4) < .1 and abs(b['z1'] - 7.2) < .1 and abs(b['depth'] - .36) < .05
+    assert abs((b['bearing0'] - 330 + 180) % 360 - 180) < 8 and abs((b['bearing1'] - 30 + 180) % 360 - 180) < 8  # spans north
+    runs = {r['kind']: r for r in p['runs']}; assert set(runs) == {'pegs', 'cable'}
+    assert abs((runs['pegs']['bearing'] - 190 + 180) % 360 - 180) < 8 and abs((runs['cable']['bearing'] - 345 + 180) % 360 - 180) < 8
+    assert abs(runs['cable']['z0'] - 2.9) < .3 and abs(runs['pegs']['z1'] - 10.5) < .4
+
+def test_structure_fit_ignores_vegetation():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    clean = sf.fit(*_pole_cloud(np.random.default_rng(6)), seeds=[(0, 0)])[0]['params']
+    bushy = sf.fit(*_pole_cloud(np.random.default_rng(6), bush=True), seeds=[(0, 0)])[0]['params']
+    assert not bushy['attachments'] and not bushy['runs'] and not bushy['collars']
+    assert abs(bushy['shaft']['d_base'] - clean['shaft']['d_base']) < .01

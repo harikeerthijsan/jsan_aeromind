@@ -23,6 +23,11 @@ WELL_SEEN_COVER = 0.6           # ... seen from at least this share of the way a
 TAPER_OUTLIER_M = 0.02
 SHROUD_FROM_M, SHROUD_R, SHROUD_MIN_M = 10.0, 0.5, 0.5   # head enclosure: wider than 0.5 m for at least 0.5 m
 GREEN_MARGIN = 8                # foliage: green channel above red and blue by more than this
+CELL_DEG, CELL_M = 3.0, 0.03    # unrolled surface cells for attachments
+OFF_MIN_M, OFF_MAX_M = 0.035, 0.6   # off the fitted surface: more than the noise, less than a neighbouring tree
+RUN_MIN_M = 3.0                 # pegs / cable: one bearing over at least this height
+COLLAR_COVER = 0.45             # collar: sticks out round at least this share of the circumference
+BOX_MIN_CELLS, BOX_MIN_POINTS, BOX_TOUCH_M, BOX_TOUCH_POINTS = 12, 60, 0.08, 20
 
 
 def _foliage(colors):
@@ -108,6 +113,7 @@ def fit_one(all_points, P, xy):
     slope, c0 = np.polyfit(zs, cs, 1)          # axis: centre(z) = c0 + slope * z
     p = np.polyfit(zs, rs, 1); res = rs - np.polyval(p, zs); k = np.abs(res) < TAPER_OUTLIER_M
     if k.sum() >= 5: p = np.polyfit(zs[k], rs[k], 1); res = rs[k] - np.polyval(p, zs[k])
+    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top)
     shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
     well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
     seen = len(well) / max(len(shaft_slices), 1)
@@ -115,11 +121,71 @@ def fit_one(all_points, P, xy):
               'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(2 * float(np.polyval(p, 0)), 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
               'lean': {'mm_per_m': round(float(np.hypot(*slope)) * 1000, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < .7)},
-              'shroud': shroud, 'collars': [], 'attachments': [], 'runs': [],
+              'shroud': shroud, 'collars': collars, 'attachments': boxes, 'runs': runs,
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
             'status': 'ok', 'note': None, 'params': params, 'geometry': []}
+
+
+def _attachments(Q, z, c0, slope, taper, shaft_top):
+    """What sticks out of the shaft, read from the unrolled surface (bearing x height cells, foliage already removed):
+    vertical runs (climbing pegs: regular gaps; cables: continuous), collars (all the way round) and the rest as boxes
+    that touch the surface (a blob floating away from it is a branch, not equipment)."""
+    from scipy import ndimage
+    a = Q[:, :2] - (c0 + np.outer(z, slope)); off = np.linalg.norm(a, axis=1) - np.polyval(taper, z)
+    brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360
+    on = (z > .3) & (z < shaft_top - .05) & (off > OFF_MIN_M) & (off < OFF_MAX_M)
+    NA, NZ = int(360 / CELL_DEG), int(shaft_top / CELL_M) + 1
+    ia = (brg / CELL_DEG).astype(int) % NA; iz = np.clip((z / CELL_M).astype(int), 0, NZ - 1)
+    def cells(mask):
+        img = np.zeros((NZ, NA), int); np.add.at(img, (iz[mask], ia[mask]), 1); return img >= 2
+    occ = cells(on); taken = np.zeros(len(z), bool)  # points claimed by a run or a collar: their own points, so a cable
+    # crossing a box does not cut the box in two
+    # collars: heights where the surface sticks out all the way round
+    cover = occ.mean(1); lab, n = ndimage.label(ndimage.binary_closing(cover >= COLLAR_COVER, np.ones(3)) & (cover > 0)); collars = []
+    for k in range(1, n + 1):
+        rows = np.flatnonzero(lab == k); m = on & (iz >= rows[0]) & (iz <= rows[-1]); proj = float(np.percentile(off[m], 90))
+        taken |= on & (iz >= rows[0] - 3) & (iz <= rows[-1] + 3) & (off <= proj + .03)  # and its edges
+        collars.append({'z0': round(float(np.percentile(z[m], 1)), 3), 'z1': round(float(np.percentile(z[m], 99)), 3), 'projection': round(proj, 3)})
+    # vertical runs: one bearing (+-1 cell), spanning >= RUN_MIN_M once gaps up to 0.75 m are bridged
+    col = ndimage.maximum_filter1d(cells(on & ~taken).astype(np.uint8), 3, axis=1, mode='wrap').astype(bool); spans = []
+    for j in range(NA):
+        lab, n = ndimage.label(ndimage.binary_closing(col[:, j], np.ones(int(.75 / CELL_M))) | col[:, j])
+        for k in range(1, n + 1):
+            rows = np.flatnonzero(lab == k)
+            if (rows[-1] - rows[0]) * CELL_M >= RUN_MIN_M: spans.append((j, rows[0], rows[-1]))
+    groups = []
+    for j, r0, r1 in sorted(spans):
+        if groups and j - groups[-1]['j1'] <= 2: g = groups[-1]; g['j1'] = j; g['r0'] = min(g['r0'], r0); g['r1'] = max(g['r1'], r1)
+        else: groups.append({'j0': j, 'j1': j, 'r0': r0, 'r1': r1})
+    if len(groups) > 1 and groups[0]['j0'] == 0 and groups[-1]['j1'] == NA - 1:  # one run across north
+        g = groups.pop(); groups[0].update(j0=g['j0'] - NA, r0=min(g['r0'], groups[0]['r0']), r1=max(g['r1'], groups[0]['r1']))
+    runs = []
+    for g in groups:
+        cols = np.arange(g['j0'] - 1, g['j1'] + 2) % NA; m = on & ~taken & np.isin(ia, cols) & (iz >= g['r0']) & (iz <= g['r1'])
+        if m.sum() < 30: continue
+        m &= off <= np.percentile(off[m], 90) + .03; taken |= m  # not what sticks out further at its bearing (a box)
+        filled = np.bincount(iz[m] - g['r0'], minlength=g['r1'] - g['r0'] + 1) > 0
+        starts = np.flatnonzero(np.diff(np.r_[0, filled.astype(int)]) == 1); gaps = np.diff(starts) * CELL_M
+        pegs = len(starts) >= 5 and filled.mean() < .6 and gaps.std() < .35 * gaps.mean()
+        b = np.degrees(np.angle(np.exp(1j * np.radians(brg[m])).mean())) % 360
+        runs.append({'kind': 'pegs' if pegs else 'cable', 'bearing': round(float(b), 1), 'z0': round(float(z[m].min()), 3),
+                     'z1': round(float(z[m].max()), 3), 'offset': round(float(np.median(off[m])), 3), **({'spacing': round(float(np.median(gaps)), 3)} if pegs else {})})
+    # boxes: the rest, unrolled from the emptiest bearing so nothing is cut in two at north
+    left = on & ~taken; rest = cells(left); shift = int(np.argmin(rest.sum(0))); R = np.roll(rest, -shift, axis=1)
+    lab, n = ndimage.label(ndimage.binary_closing(R, np.ones((5, 3))) | R)
+    boxes = []; cell_of = (iz * NA + (ia - shift) % NA)
+    for k in range(1, n + 1):
+        cl = np.argwhere(lab == k)
+        if len(cl) < BOX_MIN_CELLS: continue
+        m = left & np.isin(cell_of, cl[:, 0] * NA + cl[:, 1])
+        if m.sum() < BOX_MIN_POINTS or (off[m] < BOX_TOUCH_M).sum() < BOX_TOUCH_POINTS: continue
+        j0, j1 = cl[:, 1].min(), cl[:, 1].max() + 1
+        boxes.append({'kind': 'box', 'z0': round(float(np.percentile(z[m], 1)), 3), 'z1': round(float(np.percentile(z[m], 99)), 3),
+                      'bearing0': round(float(((j0 + shift) * CELL_DEG) % 360), 1), 'bearing1': round(float(((j1 + shift) * CELL_DEG) % 360), 1),
+                      'depth': round(float(np.percentile(off[m], 95)), 3), 'points': int(m.sum())})
+    return collars, boxes, runs
 
 
 def _shroud(slices, Q, z, ctr):

@@ -70,7 +70,7 @@ Two new tables (created at startup by `Base.metadata.create_all`; no migration s
 | `geometry` | JSON | members to draw (below) |
 | `created_at` | datetime | |
 
-`params` (all lengths in metres, heights above `ground_z`):
+`params` (all lengths in metres, heights above `ground_z`; directions are compass bearings, 0° = grid north, clockwise):
 
 ```json
 {"height": 15.63,
@@ -78,8 +78,8 @@ Two new tables (created at startup by `Base.metadata.create_all`; no migration s
  "lean": {"mm_per_m": 7.5, "direction_deg": 212, "uncertain": true},
  "shroud": {"z0": 13.4, "z1": 15.57, "d": 1.25},
  "collars": [{"z0": 11.07, "z1": 11.19, "projection": 0.22}],
- "attachments": [{"kind": "box", "z0": 5.95, "z1": 7.18, "angle0": 300, "angle1": 108, "depth": 0.36}],
- "runs": [{"kind": "pegs|cable", "angle": 260, "z0": 0.4, "z1": 12.1, "offset": 0.11}],
+ "attachments": [{"kind": "box", "z0": 5.95, "z1": 7.18, "bearing0": 300, "bearing1": 108, "depth": 0.36}],
+ "runs": [{"kind": "pegs|cable", "bearing": 260, "z0": 0.4, "z1": 12.1, "offset": 0.11}],
  "coverage": {"good_slices_pct": 64, "seen_around_pct": 58}}
 ```
 
