@@ -1,4 +1,4 @@
-import os, uuid, hashlib, hmac, shutil, csv, io, tempfile, zipfile, threading, math, time
+import os, uuid, hashlib, hmac, shutil, csv, io, json, tempfile, zipfile, threading, math, time
 from urllib.parse import quote
 from collections import Counter
 from pathlib import Path, PurePosixPath
@@ -1308,6 +1308,114 @@ def fit_structures(model_id:int,background:BackgroundTasks,db:Session=Depends(ge
     if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
     if (m.quality or {}).get('source')!='pointcloud':raise HTTPException(400,'Fitting structures needs a LiDAR point-cloud model')
     _fit_state(db,m,'queued');gpu.start(background,'fit_structures',model_id=model_id);return {'model_id':model_id,'state':'queued'}
+def _model_frame(db,model_id):
+    """(origin, crs) of a LiDAR model: its members are in metres from this origin."""
+    m=db.get(Model3D,model_id);pc=((m.quality or {}).get('pointcloud') or {}) if m else {};return pc.get('origin'),pc.get('crs')
+def _survey_key(db,fit):
+    ins=db.get(Inspection,fit.inspection_id);return (ins.created_at,ins.id,fit.model_id)
+def _previous_fit(db,fit):
+    """The fit to compare with: from the most recent earlier inspection with a usable fit of the same fitter version (its newest
+    model). Rebuilds of the same inspection never count. Returns (fit | None, reason when None)."""
+    ins=db.get(Inspection,fit.inspection_id)
+    earlier=db.scalars(select(StructureFit).join(Inspection,Inspection.id==StructureFit.inspection_id).where(
+        StructureFit.structure_id==fit.structure_id,StructureFit.inspection_id!=fit.inspection_id,StructureFit.status.in_(('ok','partial')),
+        or_(Inspection.created_at<ins.created_at,and_(Inspection.created_at==ins.created_at,Inspection.id<ins.id)))).all()
+    if not earlier:return None,'no earlier survey of this structure'
+    same=[f for f in earlier if f.fitter_version==fit.fitter_version]
+    if not same:return None,'the earlier survey was fitted with another version of the fitter: refit it to compare'
+    return max(same,key=lambda f:_survey_key(db,f)),None
+def _shift(geometry,d):
+    """Members moved by d (one survey's origin to another's)."""
+    mv=lambda p:[round(p[0]+d[0],4),round(p[1]+d[1],4),round(p[2]+d[2],4)];out=[]
+    for g in geometry or []:
+        g=dict(g)
+        for k in ('p0','p1','c','center'):
+            if k in g:g[k]=mv(g[k])
+        if 'points' in g:g['points']=[mv(p) for p in g['points']]
+        out.append(g)
+    return out
+def _new_change():return {'item':'structure','kind':'added','ref':'shaft','previous':None,'current':None,'delta':None,'unit':None,'threshold':None}
+def _fit_view(db,fit):
+    """A structure as fitted in one model, with the previous survey's fit (moved into this model's frame) and the changes."""
+    from .structure_compare import compare
+    s=db.get(Structure,fit.structure_id);prev,reason=_previous_fit(db,fit);changes=[];previous=None
+    if fit.status=='failed':reason=fit.note or 'not fitted as a monopole';prev=None
+    elif prev:
+        (po,pcrs),(co,ccrs)=_model_frame(db,prev.model_id),_model_frame(db,fit.model_id)
+        geo=_shift(prev.geometry,[po[i]-co[i] for i in range(3)]) if po and co and pcrs==ccrs else None
+        if geo is None:reason='the earlier survey uses another coordinate system, so its model is not drawn'
+        pins=db.get(Inspection,prev.inspection_id)
+        previous={'fit_id':prev.id,'inspection_id':prev.inspection_id,'inspection_label':pins.label,'date':pins.created_at,'model_id':prev.model_id,
+                  'status':prev.status,'params':prev.params,'geometry':geo}
+        changes=compare(prev.params or {},fit.params or {})
+    elif reason.startswith('no earlier') and _earlier_fitted(db,s.site_id,fit.inspection_id):changes=[_new_change()]  # the site was surveyed before, without it
+    return {'structure':to_dict(s),'fit':{'id':fit.id,'model_id':fit.model_id,'inspection_id':fit.inspection_id,'fitter_version':fit.fitter_version,
+            'status':fit.status,'note':fit.note,'params':fit.params,'geometry':fit.geometry},'previous':previous,'previous_reason':reason,'changes':changes}
+def _earlier_fitted(db,site_id,inspection_id):
+    ins=db.get(Inspection,inspection_id)
+    return bool(db.scalar(select(func.count()).select_from(StructureFit).join(Inspection,Inspection.id==StructureFit.inspection_id).where(
+        Inspection.site_id==site_id,Inspection.id!=inspection_id,Inspection.created_at<=ins.created_at)))
+def _not_found(db,site_id,inspection_id,present):
+    """Structures at the site fitted in an earlier survey but not in this one: [(structure, its latest earlier fit)]."""
+    ins=db.get(Inspection,inspection_id);out=[]
+    for s in db.scalars(select(Structure).where(Structure.site_id==site_id,Structure.retired_at.is_(None),Structure.id.not_in(present or [-1]))).all():
+        fits=[f for f in db.scalars(select(StructureFit).where(StructureFit.structure_id==s.id)).all() if _survey_key(db,f)[:2]<(ins.created_at,ins.id)]
+        if fits:out.append((s,max(fits,key=lambda f:_survey_key(db,f))))
+    return out
+@app.get('/api/v1/models/{model_id}/structures')
+def model_structures(model_id:int,db:Session=Depends(get_db)):
+    """The structures fitted in this model (CAD members, measured values), each with the previous survey and what changed."""
+    m=db.get(Model3D,model_id)
+    if not m:raise HTTPException(404,'3D model not found')
+    ins=db.get(Inspection,m.inspection_id);fits=db.scalars(select(StructureFit).where(StructureFit.model_id==model_id).order_by(StructureFit.structure_id)).all()
+    views=sorted((_fit_view(db,f) for f in fits),key=lambda v:v['structure']['label'])
+    missing=[{'structure':to_dict(s),'previous':{'inspection_id':f.inspection_id,'model_id':f.model_id,'params':f.params}} for s,f in _not_found(db,ins.site_id,ins.id,[f.structure_id for f in fits])]
+    return {'model_id':model_id,'state':(m.quality or {}).get('structures_fit'),'structures':views,'not_found':missing}
+def _latest_fit(db,structure_id):
+    fits=db.scalars(select(StructureFit).where(StructureFit.structure_id==structure_id)).all()
+    return max(fits,key=lambda f:_survey_key(db,f)) if fits else None
+@app.get('/api/v1/sites/{site_id}/structures')
+def site_structures(site_id:int,db:Session=Depends(get_db)):
+    """Every structure at the site (retired ones too) with its latest fit and how many changes that survey showed."""
+    out=[]
+    for s in db.scalars(select(Structure).where(Structure.site_id==site_id).order_by(Structure.label)).all():
+        f=_latest_fit(db,s.id);v=_fit_view(db,f) if f else None
+        out.append(to_dict(s)|{'latest':{'inspection_id':f.inspection_id,'model_id':f.model_id,'status':f.status,'height':(f.params or {}).get('height'),
+                                          'changes':len([c for c in v['changes'] if c['kind']!='not_comparable'])} if f else None})
+    return out
+@app.get('/api/v1/sites/{site_id}/structure-changes.csv')
+def structure_changes_csv(site_id:int,db:Session=Depends(get_db)):
+    """One row per change on each structure's latest survey, plus structures the site's latest survey did not find."""
+    site=db.get(Site,site_id)
+    if not site:raise HTTPException(404,'Site not found')
+    buf=io.StringIO();w=csv.writer(buf)
+    w.writerow(['site','structure','easting','northing','inspection_id','previous_inspection_id','item','kind','previous','current','delta','unit','threshold'])
+    val=lambda v:'' if v is None else (v if isinstance(v,(int,float,str)) else json.dumps(v))
+    latest=[];structures=db.scalars(select(Structure).where(Structure.site_id==site_id,Structure.retired_at.is_(None)).order_by(Structure.label)).all()
+    for s in structures:
+        f=_latest_fit(db,s.id)
+        if not f:continue
+        latest.append(f);v=_fit_view(db,f)
+        for c in v['changes']:
+            w.writerow([site.code,s.label,s.easting,s.northing,f.inspection_id,(v['previous'] or {}).get('inspection_id',''),c['item'],c['kind'],
+                        val(c['previous']),val(c['current']),val(c['delta']),val(c['unit']),val(c['threshold'])])
+    if latest:
+        last=max(latest,key=lambda f:_survey_key(db,f))
+        present=[f.structure_id for f in db.scalars(select(StructureFit).where(StructureFit.inspection_id==last.inspection_id)).all()]
+        for s,f in _not_found(db,site_id,last.inspection_id,present):
+            w.writerow([site.code,s.label,s.easting,s.northing,last.inspection_id,f.inspection_id,'structure','not_found','','','','',''])
+    return Response(buf.getvalue(),media_type='text/csv',headers={'Content-Disposition':f'attachment; filename="{site.code}_structure_changes.csv"'})
+class StructureUpdate(BaseModel):
+    label:str|None=Field(None,min_length=1,max_length=80)
+    retired:bool|None=None
+@app.patch('/api/v1/structures/{structure_id}')
+def update_structure(structure_id:int,data:StructureUpdate,db:Session=Depends(get_db)):
+    """Rename a structure, or retire it (a reviewer's call: one missing from a survey is never retired automatically)."""
+    s=db.get(Structure,structure_id)
+    if not s:raise HTTPException(404,'Structure not found')
+    if data.label is not None:s.label=data.label.strip() or s.label
+    if data.retired is not None:s.retired_at=(s.retired_at or now()) if data.retired else None
+    db.commit();db.refresh(s);return to_dict(s)
 @app.get('/api/v1/inspections/{inspection_id}/detection-classes')
 def detection_classes(inspection_id:int,db:Session=Depends(get_db)):
     """Every unique class detected in the inspection's photos: detections and photos per class (rejected ones left out)."""

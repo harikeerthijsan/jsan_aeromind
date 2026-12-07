@@ -1972,3 +1972,80 @@ def test_structure_compare_collars_attachments_and_runs():
     c = compare(_params(), _params(runs=[{'kind': 'cable', 'bearing': 345 + 25, 'z0': 2.9, 'z1': 11.3, 'offset': .1}]))
     assert _kinds(c) == {('run', 'added'), ('run', 'removed')}
     assert compare(_params(), _params(runs=[{'kind': 'pegs', 'bearing': 355, 'z0': 2.9, 'z1': 11.3, 'offset': .1}])) == []  # pegs vs cable is not a change
+
+# ---------- structures: read API (previous survey, changes, CSV, rename) ----------
+def _history(db, origins=((381253.17, 391329.388, 32.294),) * 3, crs=(CRS_BNG,) * 3, versions=('monopole-1',) * 3):
+    """Site with survey I1 (older: model a), I2 (models b1 then b2, a rebuild); structure S in all three, T only in I1."""
+    from datetime import timedelta
+    from app.models import Inspection, Structure, StructureFit
+    site_id, (i1, i2) = _structures_site(db, 'HIST')
+    db.get(Inspection, i1).created_at = now_utc() - timedelta(days=60); db.commit()
+    a = _lidar_model(db, i1, origin=origins[0], crs=crs[0]); b1 = _lidar_model(db, i2, origin=origins[1], crs=crs[1]); b2 = _lidar_model(db, i2, origin=origins[2], crs=crs[2])
+    S = Structure(site_id=site_id, label='Pole A', easting=381237.0, northing=391338.6, crs=CRS_BNG); T = Structure(site_id=site_id, label='Pole B', easting=381276.0, northing=391317.0, crs=CRS_BNG)
+    db.add_all([S, T]); db.flush()
+    geo = [{'type': 'frustum', 'ref': 'shaft', 'p0': [0.0, 0.0, 0.0], 'p1': [0.0, 0.0, 13.2], 'r0': .32, 'r1': .2}]
+    for model, ins, p, v in ((a, i1, _params(), versions[0]), (b1, i2, _params(height=99.0), versions[1]), (b2, i2, _params(height=15.7, collars=[]), versions[2])):
+        db.add(StructureFit(structure_id=S.id, model_id=model, inspection_id=ins, fitter_version=v, status='ok', params=p, geometry=geo))
+    db.add(StructureFit(structure_id=T.id, model_id=a, inspection_id=i1, fitter_version=versions[0], status='ok', params=_params(), geometry=geo))
+    db.commit(); return site_id, (i1, i2), (a, b1, b2), (S.id, T.id)
+
+def now_utc():
+    from app.models import now
+    return now()
+
+def test_model_structures_previous_survey():
+    from app.database import SessionLocal
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2), (a, b1, b2), (s, t) = _history(db)
+        v = client.get(f'/api/v1/models/{b2}/structures').json()
+        assert [x['structure']['label'] for x in v['structures']] == ['Pole A']
+        x = v['structures'][0]; assert x['previous']['model_id'] == a and x['previous']['inspection_id'] == i1  # never the rebuild b1
+        assert {(c['item'], c['kind']) for c in x['changes']} == {('height', 'changed'), ('collar', 'removed')}
+        assert [n['structure']['label'] for n in v['not_found']] == ['Pole B']  # in the earlier survey, not in this one
+        v1 = client.get(f'/api/v1/models/{a}/structures').json()
+        assert all(x['previous'] is None and 'no earlier survey' in x['previous_reason'] for x in v1['structures'])
+
+def test_model_structures_other_fitter_version_is_not_compared():
+    from app.database import SessionLocal
+    with TestClient(app) as client, SessionLocal() as db:
+        *_, (a, b1, b2), _ = _history(db, versions=('monopole-0', 'monopole-1', 'monopole-1'))
+        x = client.get(f'/api/v1/models/{b2}/structures').json()['structures'][0]
+        assert x['previous'] is None and 'refit' in x['previous_reason'].lower() and x['changes'] == []
+
+def test_model_structures_previous_geometry_shift():
+    from app.database import SessionLocal
+    o = (381253.17, 391329.388, 32.294); o2 = (o[0] - 10, o[1] + 5, o[2] - 1)
+    with TestClient(app) as client, SessionLocal() as db:
+        *_, (a, b1, b2), _ = _history(db, origins=(o, o2, o2))
+        prev = client.get(f'/api/v1/models/{b2}/structures').json()['structures'][0]['previous']
+        assert prev['geometry'][0]['p0'] == pytest.approx([10, -5, 1]) and prev['geometry'][0]['p1'] == pytest.approx([10, -5, 14.2])
+    with TestClient(app) as client, SessionLocal() as db:
+        *_, (a, b1, b2), _ = _history(db, crs=('WGS 84 / UTM zone 30N', CRS_BNG, CRS_BNG))
+        x = client.get(f'/api/v1/models/{b2}/structures').json()['structures'][0]
+        assert x['previous']['geometry'] is None and 'coordinate system' in x['previous_reason'] and x['changes']
+
+def test_structure_changes_csv_and_site_list():
+    import csv, io
+    from app.database import SessionLocal
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2), _, _ = _history(db)
+        rows = list(csv.DictReader(io.StringIO(client.get(f'/api/v1/sites/{site_id}/structure-changes.csv').text)))
+        assert {(r['structure'], r['item'], r['kind']) for r in rows} == {('Pole A', 'height', 'changed'), ('Pole A', 'collar', 'removed'), ('Pole B', 'structure', 'not_found')}
+        assert all(r['inspection_id'] == str(i2) and r['previous_inspection_id'] == str(i1) for r in rows)
+        L = {x['label']: x for x in client.get(f'/api/v1/sites/{site_id}/structures').json()}
+        assert L['Pole A']['latest']['inspection_id'] == i2 and L['Pole A']['latest']['changes'] == 3 and L['Pole B']['latest']['inspection_id'] == i1
+
+def test_structure_rename_and_retire():
+    from app.database import SessionLocal
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, _, _, (s, t) = _history(db)
+        assert client.patch(f'/api/v1/structures/{s}', json={'label': 'North mast'}).json()['label'] == 'North mast'
+        assert client.patch(f'/api/v1/structures/{t}', json={'retired': True}).json()['retired_at']
+        L = {x['label']: x for x in client.get(f'/api/v1/sites/{site_id}/structures').json()}
+        assert set(L) == {'North mast', 'Pole B'} and L['Pole B']['retired_at']
+        assert client.patch(f'/api/v1/structures/{t}', json={'label': ''}).status_code == 422
+
+def test_structure_endpoints_roles():
+    from app.auth import minimum_role
+    assert minimum_role('/api/v1/models/27/fit-structures', 'POST') == 'inspector' and minimum_role('/api/v1/structures/3', 'PATCH') == 'inspector'
+    assert minimum_role('/api/v1/models/27/structures', 'GET') == 'viewer' and minimum_role('/api/v1/sites/1/structure-changes.csv', 'GET') == 'viewer'
