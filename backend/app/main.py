@@ -698,7 +698,7 @@ def _pc_apply(db,r,job_id,model_id):
     job.detail=(f"3D model from point cloud: {info.get('points_total',0):,} points ({info.get('points_used',0):,} used)"
                 +(f" · {r['registered_images']}/{r['images_total']} photos aligned (ICP {al['icp_rms_m']} m, {al['inliers_pct']}% on the cloud)" if al else f" · {r.get('boxes_note','')}")
                 +(f" · {r['warning']}" if r.get('warning') else '')+f" · {r['seconds']}s")[:2000]
-    db.commit();auto_boxes(db,m3);return {'model_id':m3.id,'status':m3.status}
+    db.commit();auto_boxes(db,m3);auto_fit(db,m3);return {'model_id':m3.id,'status':m3.status}
 def _pc_fail(db,error,job_id,model_id):_recon_fail(db,error,job_id,model_id,True)
 gpu.register('run_pointcloud_model',prepare=_pc_prepare,apply=_pc_apply,fail=_pc_fail,progress=lambda *a,**k:_job_progress(*a,**k))  # defined further down
 @app.delete('/api/v1/media/{media_id}',status_code=204)
@@ -1254,6 +1254,60 @@ def registrations_status(model_id:int,db:Session=Depends(get_db)):
     t=_boxes_task(db,model_id)
     return {'model_id':model_id,'state':t.status if t else 'none','error':((t.error or {}).get('detail') if t and t.status=='failed' else None),
             'finished_at':t.finished_at if t else None,'boxes':db.scalar(select(func.count()).select_from(RegistrationCandidate).where(RegistrationCandidate.model_id==model_id)) or 0}
+# ---------- structures: CAD models of the monopoles in LiDAR models, kept across surveys (app/structure_fit.py) ----------
+STRUCTURE_MATCH_M=1.5  # a fit within this distance of a known structure at the site is that structure
+def _fit_state(db,model,state,**info):
+    """Fitting progress on the model (quality.structures_fit), like the 3D-box state: queued | running | done | failed."""
+    model.quality={**(model.quality or {}),'structures_fit':{'state':state,'at':now().isoformat(),**info}};db.commit()
+def _model_dir(model):return (model.quality or {}).get('source_model_dir') or f'{model.inspection_id}_{model.job_id}'
+def _fit_prepare(db,model_id):
+    m=db.get(Model3D,model_id);q=(m.quality or {}) if m else {};pc=q.get('pointcloud') or {};origin=pc.get('origin')
+    if not m or m.status!='completed' or q.get('source')!='pointcloud':raise HTTPException(404,'Completed LiDAR point-cloud model not found')
+    if not origin:raise HTTPException(409,'This model has no point-cloud origin')
+    seeds=[[s['x']-origin[0],s['y']-origin[1]] for s in ((pc.get('cameras') or {}).get('structures') or [])]  # where the photos look
+    _fit_state(db,m,'running')
+    return {'cloud':f"{_model_dir(m)}/{(q.get('files') or {}).get('dense_ply','dense/fused.ply')}",'seeds':seeds or None}
+def _structure_label(n):return 'Pole '+(chr(65+n) if n<26 else str(n+1))
+def _fit_apply(db,result,model_id):
+    """Each fitted structure becomes a fit of a known structure at the site (nearest within STRUCTURE_MATCH_M, one each, same
+    coordinate system) or a new one, labelled west to east. Structures not seen in this survey are left alone (not retired)."""
+    m=db.get(Model3D,model_id);ins=db.get(Inspection,m.inspection_id);pc=(m.quality or {}).get('pointcloud') or {};o=pc.get('origin') or [0,0,0];crs=pc.get('crs')
+    found=result.get('structures') or [];E=[(o[0]+r['xy'][0],o[1]+r['xy'][1]) for r in found]
+    known=db.scalars(select(Structure).where(Structure.site_id==ins.site_id,Structure.retired_at.is_(None),Structure.crs==crs if crs else Structure.crs.is_(None))).all()
+    pairs=sorted((math.hypot(e[0]-s.easting,e[1]-s.northing),i,s.id) for i,e in enumerate(E) for s in known)
+    match,taken={},set()
+    for d,i,sid in pairs:
+        if d<=STRUCTURE_MATCH_M and i not in match and sid not in taken:match[i]=sid;taken.add(sid)
+    n=db.scalar(select(func.count()).select_from(Structure).where(Structure.site_id==ins.site_id)) or 0
+    for i in sorted((i for i in range(len(found)) if i not in match),key=lambda i:E[i][0]):  # new ones, west to east
+        r=found[i];s=Structure(site_id=ins.site_id,label=_structure_label(n),kind=r.get('kind') or 'monopole',easting=E[i][0],northing=E[i][1],crs=crs,ground_z=o[2]+r['ground_z'])
+        db.add(s);db.flush();match[i]=s.id;n+=1
+    db.execute(delete(StructureFit).where(StructureFit.model_id==model_id))  # a refit replaces this model's fits
+    for i,r in enumerate(found):
+        db.add(StructureFit(structure_id=match[i],model_id=model_id,inspection_id=m.inspection_id,fitter_version=result.get('fitter_version') or '?',
+                            status=r['status'],note=r.get('note'),params=r.get('params') or {},geometry=r.get('geometry') or []))
+    db.commit();_fit_state(db,m,'done',found=len(found),fitter_version=result.get('fitter_version'));return {'model_id':model_id,'structures':len(found)}
+def _fit_fail(db,error,model_id):
+    m=db.get(Model3D,model_id)
+    if m:_fit_state(db,m,'failed',error=str((error or {}).get('detail') or error)[:500])
+gpu.register('fit_structures',prepare=_fit_prepare,apply=_fit_apply,fail=_fit_fail)
+def auto_fit(db,model)->bool:
+    """Fit the structures as soon as a LiDAR model is built, so the 3D Twin can show them without anyone pressing Refit."""
+    try:
+        if model.status!='completed' or (model.quality or {}).get('source')!='pointcloud':return False
+        _fit_state(db,model,'queued')
+        if gpu.REMOTE:gpu.submit('fit_structures',{'model_id':model.id})
+        else:threading.Thread(target=gpu.run_local,args=('fit_structures',{'model_id':model.id}),daemon=True).start()
+        return True
+    except Exception as e:
+        print(f'Structure fit for model {getattr(model,"id",None)} not queued: {e}',flush=True);return False
+@app.post('/api/v1/models/{model_id}/fit-structures',status_code=202)
+def fit_structures(model_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
+    """Fit (again) the monopoles in a LiDAR point-cloud model: CAD members for the 3D Twin and values compared between surveys."""
+    m=db.get(Model3D,model_id)
+    if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
+    if (m.quality or {}).get('source')!='pointcloud':raise HTTPException(400,'Fitting structures needs a LiDAR point-cloud model')
+    _fit_state(db,m,'queued');gpu.start(background,'fit_structures',model_id=model_id);return {'model_id':model_id,'state':'queued'}
 @app.get('/api/v1/inspections/{inspection_id}/detection-classes')
 def detection_classes(inspection_id:int,db:Session=Depends(get_db)):
     """Every unique class detected in the inspection's photos: detections and photos per class (rejected ones left out)."""

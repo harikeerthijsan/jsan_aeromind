@@ -441,6 +441,18 @@ def register_assets(payload, progress=None):
                 if not (d / storage.IN_USE).exists(): shutil.rmtree(d, ignore_errors=True)
     return [plain(c) for c in out]
 
+def fit_structures(payload, progress=None):
+    """payload: {'cloud': model file under RECON_DIR, 'seeds': [[x, y], ...] (model-local) | None} -> {'fitter_version', 'structures'}"""
+    import numpy as np
+    from . import structure_fit  # numpy + scipy: the worker has them, the Railway server does not
+    path = storage.fetch(reconstruct.RECON_DIR / payload['cloud'])
+    if not path.is_file(): raise HTTPException(404, f"Point cloud {payload['cloud']} not found")
+    progress and progress('fitting', 20, 'Reading the point cloud')
+    cloud = reconstruct.read_ply(path); P = cloud['points']
+    colors = cloud['colors'] if cloud['colors'] is not None else np.full((len(P), 3), 128, np.uint8)  # grey: nothing counts as foliage
+    progress and progress('fitting', 50, 'Fitting the structures')
+    return {'fitter_version': structure_fit.FITTER_VERSION, 'structures': plain(structure_fit.fit(P, colors, payload.get('seeds')))}
+
 def plain(v):
     """numpy arrays/scalars inside dicts and lists -> JSON-friendly Python values."""
     if isinstance(v, dict): return {k: plain(x) for k, x in v.items()}
@@ -448,4 +460,4 @@ def plain(v):
     return v.tolist() if hasattr(v, 'tolist') else v
 
 COMPUTE = {'run_detection': detect, 'run_reconstruction': reconstruct_model, 'run_pointcloud_model': pointcloud_model, 'convert_pointcloud': convert_pointcloud, 'model_scale': model_scale, 'vendor_suggestion': vendor_suggestion,
-           'condition_assessment': condition_assessment, 'register_assets': register_assets}
+           'condition_assessment': condition_assessment, 'register_assets': register_assets, 'fit_structures': fit_structures}

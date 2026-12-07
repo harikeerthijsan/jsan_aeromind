@@ -1838,3 +1838,79 @@ def test_structure_tables_exist():
     with TestClient(app):
         names = inspect(engine).get_table_names()
     assert {'structures', 'structure_fits'} <= set(names)
+
+# ---------- structures: fitting task, identity across surveys ----------
+CRS_BNG = 'OSGB36 / British National Grid + ODN height'
+
+def _lidar_model(db, inspection_id, origin=(381253.17, 391329.388, 32.294), crs=CRS_BNG, seeds=()):
+    from app.models import Job, Model3D
+    job = Job(inspection_id=inspection_id, status='completed', progress=100, stage='done'); db.add(job); db.flush()
+    m = Model3D(inspection_id=inspection_id, job_id=job.id, status='completed', dense=True,
+                quality={'source': 'pointcloud', 'files': {'dense_ply': 'dense/fused.ply'},
+                         'pointcloud': {'origin': list(origin), 'crs': crs, 'cameras': {'structures': [{'x': origin[0] + x, 'y': origin[1] + y, 'photos': 10} for x, y in seeds]}}})
+    db.add(m); db.commit(); return m.id
+
+def _fake_fit(xy, status='ok', height=15.0, lean=4.0):
+    return {'xy': list(xy), 'ground_z': -1.4, 'kind': 'monopole' if status != 'failed' else 'unknown', 'status': status, 'note': None,
+            'params': {'height': height, 'lean': {'mm_per_m': lean, 'direction_deg': 90.0, 'uncertain': False}},
+            'geometry': [{'type': 'frustum', 'ref': 'shaft', 'p0': [xy[0], xy[1], -1.4], 'p1': [xy[0], xy[1], 11.0], 'r0': .3, 'r1': .2}]}
+
+def _structures_site(db, code):
+    import uuid
+    from app.models import Inspection, Site
+    site = Site(code=f'{code}-{uuid.uuid4().hex[:8]}', name='Structures test'); db.add(site); db.flush()
+    ins = [Inspection(site_id=site.id, label=f'Survey {i}') for i in (1, 2)]; db.add_all(ins); db.commit()
+    return site.id, [i.id for i in ins]
+
+def test_fit_structures_creates_and_matches_structures(monkeypatch):
+    from sqlalchemy import select
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Model3D, Structure, StructureFit
+    results = {}
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', lambda payload, progress=None: {'fitter_version': 'monopole-1', 'structures': results['now']})
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2) = _structures_site(db, 'FIT')
+        m1 = _lidar_model(db, i1, seeds=[(-16, 9), (23, -12), (-2.5, .7)])
+        results['now'] = [_fake_fit((23, -12)), _fake_fit((-16, 9)), _fake_fit((-2.5, .7))]
+        r = client.post(f'/api/v1/models/{m1}/fit-structures'); assert r.status_code == 202
+        S = {s.label: s for s in db.scalars(select(Structure).where(Structure.site_id == site_id))}
+        assert sorted(S) == ['Pole A', 'Pole B', 'Pole C'] and S['Pole A'].easting < S['Pole B'].easting < S['Pole C'].easting  # west to east
+        assert abs(S['Pole A'].easting - (381253.17 - 16)) < 1e-6 and S['Pole A'].crs == CRS_BNG
+        client.post(f'/api/v1/models/{m1}/fit-structures')  # refit replaces this model's fits
+        assert db.scalar(select(StructureFit.id).where(StructureFit.model_id == m1).order_by(StructureFit.id)) and \
+            len(db.scalars(select(StructureFit).where(StructureFit.model_id == m1)).all()) == 3
+        m2 = _lidar_model(db, i2, origin=(381253.17 + 10, 391329.388, 32.294))  # next survey, another origin
+        results['now'] = [_fake_fit((-16 - 10 + .8, 9)), _fake_fit((40, 0))]
+        client.post(f'/api/v1/models/{m2}/fit-structures')
+        db.expire_all(); S = {s.label: s for s in db.scalars(select(Structure).where(Structure.site_id == site_id))}
+        assert sorted(S) == ['Pole A', 'Pole B', 'Pole C', 'Pole D'] and not any(s.retired_at for s in S.values())
+        fits2 = {db.get(Structure, f.structure_id).label for f in db.scalars(select(StructureFit).where(StructureFit.model_id == m2))}
+        assert fits2 == {'Pole A', 'Pole D'}
+        q = db.get(Model3D, m2).quality['structures_fit']; assert q['state'] == 'done' and q['found'] == 2
+
+def test_fit_structures_refuses_photo_models_and_records_failures(monkeypatch):
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Model3D
+    def broken(payload, progress=None): raise RuntimeError('cloud file missing')
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', broken)
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, _) = _structures_site(db, 'FITX')
+        photo = Model3D(inspection_id=i1, status='completed', quality={}); db.add(photo); db.commit()
+        r = client.post(f'/api/v1/models/{photo.id}/fit-structures'); assert r.status_code == 400 and 'LiDAR' in r.json()['detail']
+        m = _lidar_model(db, i1); client.post(f'/api/v1/models/{m}/fit-structures')
+        db.expire_all(); mm = db.get(Model3D, m); st = mm.quality['structures_fit']
+        assert st['state'] == 'failed' and 'cloud file missing' in st['error'] and mm.status == 'completed'
+
+def test_fit_structures_worker_reads_the_model_cloud():
+    """The worker side: the model's fused.ply (float32, colours) in, plain JSON-ready structures out."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    import json
+    from app import reconstruct, tasks
+    P, C = _pole_cloud(np.random.default_rng(11), centre=(2., 1.))
+    path = reconstruct.RECON_DIR / 'fit_test_1' / 'dense' / 'fused.ply'; path.parent.mkdir(parents=True, exist_ok=True)
+    reconstruct.write_ply(path, P.astype(np.float32), C)
+    out = tasks.fit_structures({'cloud': 'fit_test_1/dense/fused.ply', 'seeds': [[2, 1]]})
+    json.dumps(out)  # no numpy left in it
+    assert out['fitter_version'] == 'monopole-1' and len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
