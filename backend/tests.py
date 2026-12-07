@@ -1831,3 +1831,10 @@ def test_structure_fit_merges_close_collars_and_duplicates():
     a = {'xy': [0, 0], 'status': 'ok', 'params': {'coverage': {'usable_slices_pct': 90}}}; b = {'xy': [.08, .05], 'status': 'partial', 'params': {'coverage': {'usable_slices_pct': 60}}}
     c = {'xy': [5, 0], 'status': 'ok', 'params': {'coverage': {'usable_slices_pct': 80}}}
     assert sf._dedupe([b, a, c]) == [a, c]
+
+def test_structure_tables_exist():
+    from sqlalchemy import inspect
+    from app.database import engine
+    with TestClient(app):
+        names = inspect(engine).get_table_names()
+    assert {'structures', 'structure_fits'} <= set(names)

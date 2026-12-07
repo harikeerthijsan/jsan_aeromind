@@ -238,3 +238,33 @@ class PointCloudFile(Base):
     copc_status: Mapped[str | None] = mapped_column(String(20), nullable=True)  # queued / converting / ready / failed
     copc_points: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     copc_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+class Structure(Base):
+    # One physical structure at a site (a monopole, later a lattice tower), kept across surveys: each LiDAR model's fit is
+    # matched to it by position (see structure_fits and app/structure_fit.py). Labels are editable; retiring is a reviewer's call.
+    __tablename__ = 'structures'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    site_id: Mapped[int] = mapped_column(ForeignKey('sites.id'), index=True)
+    label: Mapped[str] = mapped_column(String(80))
+    kind: Mapped[str] = mapped_column(String(32), default='monopole')  # monopole | unknown (not fitted as a monopole)
+    easting: Mapped[float] = mapped_column(Float)   # base centre in the survey's coordinate system
+    northing: Mapped[float] = mapped_column(Float)
+    crs: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    ground_z: Mapped[float | None] = mapped_column(Float, nullable=True)  # ground at the base, survey heights
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class StructureFit(Base):
+    # A structure as measured in one LiDAR model: tracked values (params) and the CAD members the 3D Twin draws (geometry,
+    # model-local metres). Comparisons pair fits of one fitter_version from different inspections.
+    __tablename__ = 'structure_fits'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    structure_id: Mapped[int] = mapped_column(ForeignKey('structures.id'), index=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey('models_3d.id'), index=True)
+    inspection_id: Mapped[int] = mapped_column(ForeignKey('inspections.id'), index=True)
+    fitter_version: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16))  # ok | partial | failed
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+    geometry: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
