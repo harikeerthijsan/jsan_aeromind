@@ -168,7 +168,7 @@ is `null` with a note; `changes` are still computed from `params`.
 | item | counts as a change when |
 |---|---|
 | height | \|Δ\| > 0.05 m |
-| shaft base / top diameter | \|Δ\| > 10 mm |
+| shaft base / top diameter | \|Δ\| > 20 mm (≈2× the repeatability measured on TWR-001) |
 | lean | \|Δ\| > 1.5 mm/m, or direction Δ > 20° while lean > 2 mm/m |
 | shroud | z0 or z1 moves > 0.10 m, or diameter Δ > 0.03 m |
 | collars | matched by height within 0.15 m; unmatched → added / removed |

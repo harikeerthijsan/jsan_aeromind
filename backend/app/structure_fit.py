@@ -71,6 +71,12 @@ def circle(xy, rng, tol=CIRCLE_TOL_M, r_min=R_MIN, r_max=R_MAX):
     return {'c': cen, 'r': float(rad), 'frac': float(inl.mean()), 'rms': float(np.sqrt((res ** 2).mean())), 'cover': float(cover)}
 
 
+def _line(x, y):
+    """Robust straight line y = slope * x + intercept (Theil-Sen)."""
+    from scipy.stats import theilslopes
+    r = theilslopes(y, x); return float(r[0]), float(r[1])
+
+
 def _bearing(v):
     """Compass bearing of a horizontal vector: 0 = grid north (+y), 90 = east (+x)."""
     return float(np.degrees(np.arctan2(v[0], v[1])) % 360)
@@ -124,40 +130,45 @@ def _find(P):
     return out
 
 
-def fit_one(all_points, P, xy):
-    """One monopole near xy. all_points (with foliage) give the ground; P (foliage removed) the structure."""
-    rng = np.random.default_rng(0)
+def fit_one(all_points, P, xy, axis=None):
+    """One monopole near xy. all_points (with foliage) give the ground; P (foliage removed) the structure.
+    Two passes: the first finds the axis from a guess; the second (axis = (c0, slope) of the first) takes the points and
+    slices around that axis, so the result does not depend on where the seed was (another survey's photos are elsewhere)."""
     near = np.linalg.norm(all_points[:, :2] - xy, axis=1) < NEAR_M
     if near.sum() < 100: return None
     zn = all_points[near, 2]; low = float(np.percentile(zn, 2))
     ground = float(np.median(zn[zn <= low + .15]))  # the ground layer itself, not its lowest noise
-    Q = P[np.linalg.norm(P[:, :2] - xy, axis=1) < SEARCH_M + 0.5]; z = Q[:, 2] - ground
+    Q = P[np.linalg.norm(P[:, :2] - xy, axis=1) < SEARCH_M + 1.0]; z = Q[:, 2] - ground
     if len(Q) < 200: return None
-    zmax = float(np.percentile(z, 99.9))
-    # axis guess: the middle of the pole, below any head equipment
-    band = (z > .35 * zmax) & (z < .6 * zmax)
-    g = circle(Q[band, :2], rng, tol=.03) if band.sum() >= 20 else None
-    ctr = g['c'] if g else xy
-    Q = Q[np.linalg.norm(Q[:, :2] - ctr, axis=1) < SEARCH_M]; z = Q[:, 2] - ground
-    top = float(np.percentile(z[np.linalg.norm(Q[:, :2] - ctr, axis=1) < 1.0], 99.95))
+    if axis is None:  # first pass: a vertical axis through the middle of the pole, below any head equipment
+        zmax = float(np.percentile(z, 99.9)); band = (z > .35 * zmax) & (z < .6 * zmax)
+        g = circle(Q[band, :2], np.random.default_rng(0), tol=.03) if band.sum() >= 20 else None
+        ac0, aslope = (g['c'] if g else np.asarray(xy, float)), np.zeros(2)
+    else: ac0, aslope = axis
+    on_axis = lambda h: ac0 + np.multiply.outer(np.asarray(h, float), aslope)
+    keep = np.linalg.norm(Q[:, :2] - on_axis(z), axis=1) < SEARCH_M; Q, z = Q[keep], z[keep]
+    dist = np.linalg.norm(Q[:, :2] - on_axis(z), axis=1); ctr = ac0
+    top = float(np.percentile(z[dist < 1.0], 99.95))
     slices = []
-    for z0 in np.arange(0, top, SLICE_M):
-        m = (z >= z0) & (z < z0 + SLICE_M)
-        f = circle(Q[m, :2], rng) if m.sum() >= 20 else None
+    for i, z0 in enumerate(np.arange(0, top, SLICE_M)):
+        m = (z >= z0) & (z < z0 + SLICE_M)  # each slice its own random draws: the same slice gives the same circle
+        f = circle(Q[m, :2], np.random.default_rng(i)) if m.sum() >= 20 else None
         slices.append({'z': float(z0 + SLICE_M / 2), 'n': int(m.sum()), **({k: f[k] for k in ('r', 'frac', 'rms', 'cover')} | {'c': f['c']} if f else {})})
-    shroud = _shroud(slices, Q, z, ctr)
+    shroud = _shroud(slices, z, dist)
     shaft_top = shroud['z0'] if shroud else top
     usable = [s for s in slices if 'r' in s and s['frac'] >= USABLE_FRAC and s['cover'] >= USABLE_COVER
-              and np.hypot(*(s['c'] - ctr)) < USABLE_OFFSET_M and s['z'] < shaft_top - .3 and s['z'] > 1.0 and s['r'] < SHROUD_R]
+              and np.hypot(*(s['c'] - on_axis(s['z']))) < USABLE_OFFSET_M and s['z'] < shaft_top - .3 and s['z'] > 1.0 and s['r'] < SHROUD_R]
     shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
     def failed(why):
         return {'xy': [round(float(ctr[0]), 4), round(float(ctr[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'unknown', 'status': 'failed',
                 'note': f'not a monopole (lattice not supported yet): {why}', 'params': {'height': round(top, 3)}, 'geometry': []}
     if len(usable) < 5 or len(usable) < FAILED_BELOW * len(shaft_slices): return failed('no round shaft along its height')
     zs = np.array([s['z'] for s in usable]); rs = np.array([s['r'] for s in usable]); cs = np.array([s['c'] for s in usable])
-    slope, c0 = np.polyfit(zs, cs, 1)          # axis: centre(z) = c0 + slope * z
-    p = np.polyfit(zs, rs, 1); res = rs - np.polyval(p, zs); k = np.abs(res) < TAPER_OUTLIER_M
-    if k.sum() >= 5: p = np.polyfit(zs[k], rs[k], 1); res = rs[k] - np.polyval(p, zs[k])
+    # lines through the slices (Theil-Sen: the median of pairwise slopes, so one or two slices more or less -- a hedge
+    # at the foot, an occluded side -- do not tilt them; least squares did, by 2 cm of base diameter at TWR-001)
+    (sx, ix), (sy, iy) = _line(zs, cs[:, 0]), _line(zs, cs[:, 1]); slope, c0 = np.array([sx, sy]), np.array([ix, iy])  # axis: c0 + slope * z
+    if axis is None: return fit_one(all_points, P, c0, axis=(c0, slope))  # again, around the axis just found
+    p = np.array(_line(zs, rs)); res = rs - np.polyval(p, zs); res = res[np.abs(res) < TAPER_OUTLIER_M]
     d_base, lean = 2 * float(np.polyval(p, 0)), float(np.hypot(*slope)) * 1000
     if d_base < MIN_D_M: return failed(f'its shaft is only {d_base * 1000:.0f} mm across')
     if lean > MAX_LEAN_MM_M: return failed(f'its axis leans {lean:.0f} mm/m')
@@ -263,7 +274,7 @@ def _attachments(Q, z, c0, slope, taper, shaft_top):
     return collars, boxes, runs
 
 
-def _shroud(slices, Q, z, ctr):
+def _shroud(slices, z, dist):
     """Head enclosure: the highest stretch where the outline is wider than SHROUD_R (above SHROUD_FROM_M), at least
     SHROUD_MIN_M tall. A widening lower down with a narrow stretch above it (a neck or flange, like pole A's at
     TWR-001) is not the shroud; a thin lightning rod on top does not hide it."""
@@ -277,6 +288,6 @@ def _shroud(slices, Q, z, ctr):
     if (hits[-1] - i + 1) * SLICE_M < SHROUD_MIN_M: return None
     z0 = slices[i]['z'] - SLICE_M / 2
     rs = [t['r'] for t in slices[i:] if t.get('r', 0) > SHROUD_R]
-    d = np.linalg.norm(Q[:, :2] - ctr, axis=1); body = (z >= z0) & (d > .3) & (d < 1.0)
+    body = (z >= z0) & (dist > .3) & (dist < 1.0)  # dist: from the axis
     return {'z0': round(z0, 3), 'z1': round(float(np.percentile(z[body], 99.5)), 3) if body.sum() > 20 else None,
             'd': round(2 * float(np.median(rs)), 3)}

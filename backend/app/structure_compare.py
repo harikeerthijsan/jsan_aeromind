@@ -5,9 +5,9 @@ explain (THRESHOLDS); a value either survey marks uncertain is 'not_comparable',
 member to colour in the 3D Twin: 'ref' in the current fit, 'previous_ref' in the previous one (a removed part).
 """
 
-THRESHOLDS = {
+THRESHOLDS = {  # TWR-001, same survey, seed moved 40 cm: height +-1 mm, diameter +-11 mm, lean +-0.5 mm/m, direction +-6 deg
     'height': 0.05,            # m
-    'diameter': 0.010,         # m, shaft base / top
+    'diameter': 0.020,         # m, shaft base / top: ~2x the repeatability on TWR-001 (base diameter is extrapolated through vegetation)
     'lean': 1.5,               # mm/m
     'lean_direction': 20.0,    # degrees, only while both leans exceed LEAN_HAS_DIRECTION
     'shroud_z': 0.10,          # m, shroud bottom / top

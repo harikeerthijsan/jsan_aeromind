@@ -1941,8 +1941,8 @@ def test_structure_compare_thresholds():
     assert compare(_params(), _params(height=15.6 + .049)) == []
     c = compare(_params(), _params(height=15.6 + .051)); assert _kinds(c) == {('height', 'changed')}
     assert c[0]['delta'] == pytest.approx(.051) and c[0]['unit'] == 'm' and c[0]['threshold'] == .05 and c[0]['ref'] == 'shroud'
-    assert compare(_params(), _params(shaft__d_base=.638 + .009)) == []
-    assert _kinds(compare(_params(), _params(shaft__d_top=.394 - .011))) == {('shaft.d_top', 'changed')}
+    assert compare(_params(), _params(shaft__d_base=.638 + .019)) == []
+    assert _kinds(compare(_params(), _params(shaft__d_top=.394 - .021))) == {('shaft.d_top', 'changed')}
     assert compare(_params(), _params(lean__mm_per_m=5.4)) == []
     assert _kinds(compare(_params(), _params(lean__mm_per_m=5.6))) == {('lean.mm_per_m', 'changed')}
     assert compare(_params(), _params(lean__direction_deg=119)) == []
@@ -2049,3 +2049,13 @@ def test_structure_endpoints_roles():
     from app.auth import minimum_role
     assert minimum_role('/api/v1/models/27/fit-structures', 'POST') == 'inspector' and minimum_role('/api/v1/structures/3', 'PATCH') == 'inspector'
     assert minimum_role('/api/v1/models/27/structures', 'GET') == 'viewer' and minimum_role('/api/v1/sites/1/structure-changes.csv', 'GET') == 'viewer'
+
+def test_structure_fit_does_not_depend_on_the_seed():
+    """Another survey's photos sit elsewhere, so its seed does too: the measurement must not move with it (false changes)."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(12), collar=(11.0, .22), box=(6.4, 7.2, 60, 120, .36))
+    fits = [sf.fit(P, C, seeds=[s])[0]['params'] for s in ((0, 0), (.35, -.2), (-.3, .3))]
+    for f in fits[1:]:
+        assert abs(f['shaft']['d_base'] - fits[0]['shaft']['d_base']) < .003 and abs(f['lean']['mm_per_m'] - fits[0]['lean']['mm_per_m']) < .3
+        assert abs(f['height'] - fits[0]['height']) < .01 and len(f['collars']) == len(fits[0]['collars']) and len(f['attachments']) == len(fits[0]['attachments'])
