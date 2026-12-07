@@ -1674,13 +1674,17 @@ def test_antennas_on_a_mast_head_are_boxed_on_their_panels():
 
 # ---------- structure fitter (worker side): synthetic LiDAR monopoles ----------
 def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shroud=(12.1, 15.2, 1.18), neck=None, collar=None,
-                box=None, pegs_at=None, cable_at=None, finial=None, scanned_deg=360, bush=False, centre=(0., 0.), noise=.007, density=4000):
+                box=None, pegs_at=None, cable_at=None, finial=None, antennas=None, rails=(), mast_d=.18, scanned_deg=360, bush=False, centre=(0., 0.),
+                noise=.007, density=4000):
     """LiDAR-like monopole on flat ground: points on a leaning tapered shaft (+ the parts asked for) -> (points Nx3, colors Nx3).
     shroud=(z0, z1, diameter); neck=(z0, z1, diameter); collar=(z, projection); box=(z0, z1, angle0, angle1, depth) with
     angles in degrees counter-clockwise from east; pegs_at=(angle, z0, z1, spacing); cable_at=(angle, z0, z1);
-    finial = top of a thin rod on the head."""
+    finial = top of a thin rod on the head. antennas = [(azimuth, z0, z1, width, depth, distance)] panels on an open head
+    (azimuth: compass bearing the face points to; distance: axis to panel centre), on a thin mast (mast_d) from the lowest
+    panel to the top, with horizontal rails joining the panel backs at the heights in rails."""
     import numpy as np
-    np_ = np; c0 = np_.asarray(centre, float); s = np_.asarray(lean, float); top_shaft = shroud[0] if shroud else height
+    np_ = np; c0 = np_.asarray(centre, float); s = np_.asarray(lean, float)
+    top_shaft = shroud[0] if shroud else min(a[1] for a in antennas) if antennas else height
     rad = lambda z: (d_base + (d_top - d_base) * z / top_shaft) / 2
     arc = lambda n: np_.radians(rng.uniform(0, scanned_deg, n))
     def ring_pts(z, r, th): return np_.c_[c0 + np_.outer(z, s) + np_.c_[r * np_.cos(th), r * np_.sin(th)], z]
@@ -1690,8 +1694,25 @@ def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shr
         n = int(density * np_.pi * r * r); rr = r * np_.sqrt(rng.uniform(0, 1, n)); return ring_pts(np_.full(n, z), rr, arc(n))
     parts = [tube(0, top_shaft, rad)]
     if shroud: parts += [tube(shroud[0], shroud[1], lambda z: np_.full_like(z, shroud[2] / 2)), cap(shroud[1], shroud[2] / 2)]
-    else: parts.append(cap(height, rad(height)))
+    elif not antennas: parts.append(cap(height, rad(height)))
     if neck: parts.append(tube(neck[0], neck[1], lambda z: np_.full_like(z, neck[2] / 2)))
+    if antennas:
+        parts.append(tube(top_shaft, height, lambda z: np_.full_like(z, mast_d / 2))); parts.append(cap(height, mast_d / 2))
+        backs = {}
+        for az, z0, z1, w, d, dist in antennas:
+            u = np_.array([np_.sin(np_.radians(az)), np_.cos(np_.radians(az))]); t = np_.array([u[1], -u[0]])  # out, across
+            faces = [(w * (z1 - z0), lambda n: (rng.uniform(-w / 2, w / 2, n), rng.choice([-d / 2, d / 2], n), rng.uniform(z0, z1, n))),
+                     (d * (z1 - z0), lambda n: (rng.choice([-w / 2, w / 2], n), rng.uniform(-d / 2, d / 2, n), rng.uniform(z0, z1, n))),
+                     (w * d, lambda n: (rng.uniform(-w / 2, w / 2, n), rng.uniform(-d / 2, d / 2, n), rng.choice([z0, z1], n)))]
+            for area, sample in faces:
+                a, b, z = sample(int(density * 2 * area)); base = c0 + np_.outer(z, s) + dist * u
+                parts.append(np_.c_[base + np_.outer(a, t) + np_.outer(b, u), z])
+            backs[az] = dist - d / 2, u
+        order = sorted(backs)
+        for zr in rails:  # bars from one panel back to the next, round the head
+            for a0, a1 in zip(order, order[1:] + order[:1]):
+                p0, p1 = backs[a0][0] * backs[a0][1], backs[a1][0] * backs[a1][1]; f = rng.uniform(0, 1, 600)
+                parts.append(np_.c_[c0 + zr * s + np_.outer(1 - f, p0) + np_.outer(f, p1) + rng.normal(0, .015, (600, 2)), zr + rng.normal(0, .015, 600)])
     if finial: parts.append(tube(height, finial, lambda z: np_.full_like(z, .03), n=3000))
     if collar:
         z, p = collar; parts += [tube(z, z + .12, lambda zz: rad(zz) + p), cap(z + .12, rad(z) + p)]
@@ -1913,7 +1934,8 @@ def test_fit_structures_worker_reads_the_model_cloud():
     reconstruct.write_ply(path, P.astype(np.float32), C)
     out = tasks.fit_structures({'cloud': 'fit_test_1/dense/fused.ply', 'seeds': [[2, 1]]})
     json.dumps(out)  # no numpy left in it
-    assert out['fitter_version'] == 'monopole-1' and len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
+    from app.structure_fit import FITTER_VERSION
+    assert out['fitter_version'] == FITTER_VERSION and len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
 
 # ---------- structures: what counts as a change between two surveys ----------
 def _params(**over):
@@ -2059,3 +2081,53 @@ def test_structure_fit_does_not_depend_on_the_seed():
     for f in fits[1:]:
         assert abs(f['shaft']['d_base'] - fits[0]['shaft']['d_base']) < .003 and abs(f['lean']['mm_per_m'] - fits[0]['lean']['mm_per_m']) < .3
         assert abs(f['height'] - fits[0]['height']) < .01 and len(f['collars']) == len(fits[0]['collars']) and len(f['attachments']) == len(fits[0]['attachments'])
+
+
+def test_structure_fit_sector_antennas():
+    """An open head (TWR-001's poles): three panels on a thin mast with rails between them, not a closed shroud. Found by
+    where they sit round the mast; drawn facing straight out at a standard size (their real facing is not measured)."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    ants = [(30, 13.2, 15.5, .45, .2, .5), (150, 13.2, 15.5, .45, .2, .5), (270, 13.3, 15.6, .45, .2, .5)]
+    r = sf.fit(*_pole_cloud(np.random.default_rng(13), height=15.6, shroud=None, antennas=ants, rails=(13.5, 14.1, 14.7)), seeds=[(0, 0)])[0]
+    p = r['params']; A = sorted(p['antennas'], key=lambda a: a['bearing'])
+    assert p['shroud'] is None and p['head']['kind'] == 'antennas' and abs(p['head']['z0'] - 13.2) < .15 and len(A) == 3
+    for a, (az, z0, z1, w, d, dist) in zip(A, ants):
+        assert abs((a['bearing'] - az + 180) % 360 - 180) < 3 and abs(a['z0'] - z0) < .1 and abs(a['z1'] - z1) < .1
+        assert abs(a['distance'] - dist) < .08 and a['facing'] == 'assumed_radial'
+    assert len(p['head']['rails']) == 3 and all(abs(x - y) < .1 for x, y in zip(p['head']['rails'], (13.5, 14.1, 14.7)))
+    assert abs(p['shaft']['z1'] - 13.2) < .2 and not p['collars'] and not p['attachments'] and abs(p['head']['mast_d'] - .18) < .03
+    boxes = [g for g in r['geometry'] if g['ref'].startswith('antennas[')]; assert len(boxes) == 3 and all(g['type'] == 'box' for g in boxes)
+    assert any(g['ref'] == 'head' and g['type'] == 'frustum' for g in r['geometry'])  # the mast through the head
+
+def test_structure_fit_two_panels_per_sector_count_as_one():
+    """Two panels side by side in a sector are one sector antenna (one lobe) until panels are told apart."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    ants = [(az + off, 13.0, 15.2, .3, .15, .55) for az in (0, 120, 240) for off in (-19, 19)]
+    p = sf.fit(*_pole_cloud(np.random.default_rng(14), height=15.4, shroud=None, antennas=ants), seeds=[(0, 0)])[0]['params']
+    assert len(p['antennas']) == 3 and all(min(abs((a['bearing'] - s + 180) % 360 - 180) for s in (0, 120, 240)) < 5 for a in p['antennas'])
+
+def test_structure_fit_closed_shroud_has_no_antennas():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(15)), seeds=[(0, 0)])[0]['params']
+    assert p['head']['kind'] == 'shroud' and p['antennas'] == [] and p['shroud'] and abs(p['shroud']['d'] - 1.18) < .05
+
+def test_structure_compare_antennas():
+    import copy
+    from app.structure_compare import compare
+    ants = [{'bearing': 30.0, 'distance': .5, 'z0': 13.2, 'z1': 15.5, 'width': .45, 'depth': .2, 'facing': 'assumed_radial'},
+            {'bearing': 150.0, 'distance': .5, 'z0': 13.2, 'z1': 15.5, 'width': .45, 'depth': .2, 'facing': 'assumed_radial'}]
+    head = {'z0': 13.2, 'z1': 15.5, 'kind': 'antennas', 'rails': [], 'mast_d': .18}
+    def with_ants(*mods):
+        a = copy.deepcopy(ants)
+        for i, k, v in mods: a[i][k] = v
+        return _params(shroud=None, head=head, antennas=a)
+    base = with_ants()
+    assert compare(base, with_ants((0, 'bearing', 34.9))) == []
+    c = compare(base, with_ants((0, 'bearing', 35.1))); assert _kinds(c) == {('antenna.bearing', 'changed')} and c[0]['ref'] == 'antennas[0]' and c[0]['unit'] == 'deg'
+    assert compare(base, with_ants((1, 'z0', 13.34))) == []
+    assert _kinds(compare(base, with_ants((1, 'z0', 13.36)))) == {('antenna.z0', 'changed')}
+    c = compare(base, with_ants((1, 'bearing', 200.0))); assert _kinds(c) == {('antenna', 'added'), ('antenna', 'removed')}  # 50 deg on: another antenna
+    c = compare(base, _params(shroud=None, head=head, antennas=ants[:1])); assert _kinds(c) == {('antenna', 'removed')} and c[0]['previous_ref'] == 'antennas[1]'

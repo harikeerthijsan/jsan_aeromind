@@ -9,7 +9,7 @@ centres (lean) and through their radii (taper); a shroud is where the outline wi
 """
 import numpy as np
 
-FITTER_VERSION = 'monopole-1'   # bump whenever results can change: comparisons only use fits of one version
+FITTER_VERSION = 'monopole-2'   # bump whenever results can change: comparisons only use fits of one version
 
 NEAR_M = 6.0                    # ground level from the points within this distance of the base
 SLICE_M = 0.10                  # slice height
@@ -27,6 +27,14 @@ MIN_D_M, MAX_LEAN_MM_M = 0.15, 30.0   # thinner, or leaning more, is not a monop
 FAILED_BELOW, PARTIAL_BELOW, LEAN_SEEN = 0.3, 0.5, 0.7   # shares of the shaft's heights: measured / seen all round
 FIND_CELL_M, FIND_MIN_M, FIND_MERGE_M = 0.25, 6.0, 1.5   # finding poles without seeds: tall narrow columns of points
 COLLAR_GAP_M = 0.25             # collars closer than this are one band (an equipment ring, not five collars)
+HEAD_VOX_M = 0.10               # antennas: height steps when finding a panel's bottom and top
+LOBE_INNER_M, LOBE_REACH_M = 0.15, 1.2   # a head's equipment: outside the mast, within this of the axis
+LOBE_MIN_SHARE, LOBE_GAP_DEG = 0.08, 50  # a sector holds this share of the head's points; sectors are further apart than this
+LOBE_CONTRAST = 0.5             # sectors leave a gap: somewhere round the head under half a sector's points (a shroud does not)
+PANEL_STD_M = (0.45, 0.20)      # drawn width and depth of a panel (not measured; see _antennas)
+PANEL_MIN_H_M = 0.5
+MAST_MAX_R_M = 0.15              # the mast through an open head is thin; wider circles there are the frame's joints
+PANEL_OCCUPIED, PANEL_TOP_OCCUPIED = 0.5, 0.2   # a panel: steps with half a typical step's points; upward, a fifth will do
 CELL_DEG, CELL_M = 3.0, 0.03    # unrolled surface cells for attachments
 OFF_MIN_M, OFF_MAX_M = 0.035, 0.6   # off the fitted surface: more than the noise, less than a neighbouring tree
 RUN_MIN_M = 3.0                 # pegs / cable: one bearing over at least this height
@@ -153,9 +161,17 @@ def fit_one(all_points, P, xy, axis=None):
     for i, z0 in enumerate(np.arange(0, top, SLICE_M)):
         m = (z >= z0) & (z < z0 + SLICE_M)  # each slice its own random draws: the same slice gives the same circle
         f = circle(Q[m, :2], np.random.default_rng(i)) if m.sum() >= 20 else None
-        slices.append({'z': float(z0 + SLICE_M / 2), 'n': int(m.sum()), **({k: f[k] for k in ('r', 'frac', 'rms', 'cover')} | {'c': f['c']} if f else {})})
+        reach = float(np.percentile(dist[m], 90)) if m.sum() >= 20 else 0.0  # how far it sticks out: a shroud, or antennas
+        slices.append({'z': float(z0 + SLICE_M / 2), 'n': int(m.sum()), 'reach': reach, **({k: f[k] for k in ('r', 'frac', 'rms', 'cover')} | {'c': f['c']} if f else {})})
     shroud = _shroud(slices, z, dist)
     shaft_top = shroud['z0'] if shroud else top
+    antennas, rails, mast_d = _antennas(Q, z, on_axis, shroud['z0'], top) if shroud else ([], [], None)
+    head = None
+    if len(antennas) >= 2:  # an open head: panels on a mast, not an enclosure
+        z_head = round(min(a['z0'] for a in antennas), 3); shaft_top = z_head  # a neck under the panels is the shaft's (a collar)
+        head = {'kind': 'antennas', 'z0': z_head, 'z1': round(max(a['z1'] for a in antennas), 3), 'rails': rails, 'mast_d': mast_d}; shroud = None
+    elif shroud: head = {'kind': 'shroud', 'z0': shroud['z0'], 'z1': shroud['z1']}; antennas = []
+    else: antennas = []
     usable = [s for s in slices if 'r' in s and s['frac'] >= USABLE_FRAC and s['cover'] >= USABLE_COVER
               and np.hypot(*(s['c'] - on_axis(s['z']))) < USABLE_OFFSET_M and s['z'] < shaft_top - .3 and s['z'] > 1.0 and s['r'] < SHROUD_R]
     shaft_slices = [s for s in slices if 1.0 < s['z'] < shaft_top - .3]
@@ -181,7 +197,7 @@ def fit_one(all_points, P, xy, axis=None):
               'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(d_base, 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
               'lean': {'mm_per_m': round(lean, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < LEAN_SEEN)},
-              'shroud': shroud, 'collars': collars, 'attachments': boxes, 'runs': runs,
+              'shroud': shroud, 'head': head, 'antennas': antennas, 'collars': collars, 'attachments': boxes, 'runs': runs,
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
@@ -201,6 +217,19 @@ def _members(params, c0, slope, ground, taper):
     if S and S.get('z1'):
         G.append({'type': 'frustum', 'ref': 'shroud', 'p0': at(S['z0']), 'p1': at(S['z1']), 'r0': S['d'] / 2, 'r1': S['d'] / 2})
         if params['height'] > S['z1'] + .15: G.append({'type': 'polyline', 'ref': 'height', 'points': [at(S['z1']), at(params['height'])]})
+    Hd = params.get('head')
+    if Hd and Hd['kind'] == 'antennas':
+        G.append({'type': 'frustum', 'ref': 'head', 'p0': at(Hd['z0']), 'p1': at(params['height']), 'r0': Hd['mast_d'] / 2, 'r1': Hd['mast_d'] / 2})
+        backs = {}
+        for i, a in enumerate(params['antennas']):
+            h = (a['z0'] + a['z1']) / 2; c = out_at(h, a['bearing'], a['distance'])
+            G.append({'type': 'box', 'ref': f'antennas[{i}]', 'center': c, 'bearing': a.get('azimuth', a['bearing']), 'size': [a['width'], a['depth'], round(a['z1'] - a['z0'], 3)]})
+            backs[i] = (c, a)
+        for zr in Hd['rails']:  # round the head through the panel backs
+            f = np.radians(a.get('azimuth', a['bearing']))  # the way it faces
+            ring = [[round(c[0] - a['depth'] / 2 * np.sin(f), 4), round(c[1] - a['depth'] / 2 * np.cos(f), 4), round(ground + zr, 4)]
+                    for c, a in (backs[i] for i in sorted(backs, key=lambda i: params['antennas'][i]['bearing']))]
+            G.append({'type': 'polyline', 'ref': 'head', 'points': ring + ring[:1]})
     for i, c in enumerate(params['collars']):
         G.append({'type': 'ring', 'ref': f'collars[{i}]', 'c': at((c['z0'] + c['z1']) / 2), 'axis': [*slope.round(5).tolist(), 1.0],
                   'r': round(rad((c['z0'] + c['z1']) / 2) + c['projection'], 4), 'h': round(max(c['z1'] - c['z0'], .03), 3)})
@@ -274,11 +303,84 @@ def _attachments(Q, z, c0, slope, taper, shaft_top):
     return collars, boxes, runs
 
 
+def _antennas(Q, z, on_axis, z0, top):
+    """Sector antennas on an open head, by position: the head's points around the mast form one lobe per sector (peaks of
+    their bearings, as app/registration.py boxes them). Each lobe's bearing, distance from the axis and bottom/top are
+    measured; which way a real panel faces is not (in the scans its outline, the mounting pipe behind it and two scan
+    passes blur together), so a panel is drawn at a standard size facing straight out ('facing': 'assumed_radial').
+    A closed shroud spreads its points evenly round the axis: no lobes. Returns (antennas, rail heights, mast diameter)."""
+    H = (z >= z0 - .3) & (z <= top + .05); a_all = Q[H, :2] - on_axis(z[H]); zh_all = z[H]; d_all = np.linalg.norm(a_all, axis=1)
+    out = (d_all > LOBE_INNER_M) & (d_all < LOBE_REACH_M); a, zh, d = a_all[out], zh_all[out], d_all[out]
+    mid = (zh >= z0 + .4) & (zh <= top - .3)
+    if mid.sum() < 200: return [], [], None
+    brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360
+    h = np.histogram(brg[mid], bins=36, range=(0, 360))[0].astype(float); h = (np.roll(h, 1) + 2 * h + np.roll(h, -1)) / 4
+    peaks = []
+    for i in np.argsort(-h):
+        if h[i] < LOBE_MIN_SHARE * mid.sum() / 3 or h[i] < h[(i - 1) % 36] or h[i] < h[(i + 1) % 36]: continue
+        if h.min() > LOBE_CONTRAST * h[i]: continue  # no gap anywhere round the head: an enclosure, not sectors
+        if all(min(abs(i - j), 36 - abs(i - j)) * 10 >= LOBE_GAP_DEG for j in peaks): peaks.append(i)
+    found = []; on_panel = np.zeros(len(a), bool)
+    if peaks:
+        centres = np.array(peaks) * 10 + 5.0; gap = np.abs((brg[:, None] - centres[None, :] + 180) % 360 - 180)
+        lobe = np.where(gap.min(1) <= LOBE_GAP_DEG / 2 + 15, gap.argmin(1), -1)
+        for k in range(len(peaks)):
+            m = mid & (lobe == k)
+            if m.sum() < 100: continue
+            b = float(np.degrees(np.angle(np.exp(1j * np.radians(brg[m])).mean())) % 360); dist = float(np.median(d[m]))
+            for _ in range(6):  # re-centred on the panel's own footprint, with room to spare
+                u = np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]); along = a @ u
+                inside = (along > 0) & (np.abs(a @ np.array([u[1], -u[0]])) <= PANEL_STD_M[0] / 2 + .12) & (np.abs(along - dist) <= PANEL_STD_M[1] / 2 + .08)  # not the lobe window: its peak can sit on one side wall
+                if (inside & mid).sum() < 50: break
+                b = float(np.degrees(np.angle(np.exp(1j * np.radians(brg[inside & mid])).mean())) % 360)
+                dist = float(np.percentile(along[inside & mid], 98)) - PANEL_STD_M[1] / 2  # from its front face (rails and pipes sit behind)
+            if inside.sum() < 100: continue
+            z_lo, z_hi = _panel_heights(zh[inside])
+            if z_hi - z_lo < PANEL_MIN_H_M: continue
+            on_panel |= inside
+            found.append({'bearing': round(b, 1), 'distance': round(dist, 3), 'z0': round(z_lo, 3), 'z1': round(z_hi, 3),
+                          'width': PANEL_STD_M[0], 'depth': PANEL_STD_M[1], 'facing': 'assumed_radial'})
+    found.sort(key=lambda x: x['bearing'])
+    if found:  # the mast inside the head, measured between the panels' bottom and top (not the shaft top under them)
+        lo, hi = min(x['z0'] for x in found), max(x['z1'] for x in found); core = d_all < MAST_MAX_R_M + .05
+        fits = [circle(a_all[core & (zh_all >= h_) & (zh_all < h_ + SLICE_M)], np.random.default_rng(int(h_ * 10)), r_max=MAST_MAX_R_M)
+                for h_ in np.arange(lo, hi, SLICE_M) if (core & (zh_all >= h_) & (zh_all < h_ + SLICE_M)).sum() >= 20]
+        rm = [f['r'] for f in fits if f and f['cover'] >= .5]; r_mast = float(np.median(rm)) if rm else .1
+    else: r_mast = .1
+    rails = []
+    if len(found) >= 2:  # mounting rails: thin horizontal bands of the points between the panels
+        from scipy import ndimage
+        lo, hi = min(x['z0'] for x in found) + .05, max(x['z1'] for x in found)  # not the top of the shaft below the head
+        zr = zh[~on_panel & (d > r_mast + .06)]; bins = np.arange(lo, hi, .05); hist, _ = np.histogram(zr, bins)
+        peak = (hist >= 30) & (hist > 3 * np.median(hist))  # against the background at all heights (often nothing but rails)
+        lab, n = ndimage.label(peak)
+        for i in range(1, n + 1):
+            j = np.flatnonzero(lab == i); m_ = bins[j] + .025; rails.append(round(float((m_ * hist[j]).sum() / hist[j].sum()), 3))
+    return found, rails, round(2 * r_mast, 3)
+
+
+def _panel_heights(z):
+    """A panel's bottom and top from the points in its footprint: the longest run of 10 cm steps holding at least
+    PANEL_OCCUPIED of a typical step's points (a neck or bracket under it holds far fewer), then carried up while the
+    steps hold at least PANEL_TOP_OCCUPIED (a scanner below sees the top of a panel more thinly, not less of it)."""
+    from scipy import ndimage
+    step = ((z - z.min()) / HEAD_VOX_M).astype(int); cnt = np.bincount(step); ref = np.percentile(cnt[cnt > 0], 60)
+    close = lambda ok: ndimage.binary_closing(np.r_[False, ok, False], np.ones(3))[1:-1] | ok  # a 10-20 cm gap does not end it
+    ok = close(cnt >= PANEL_OCCUPIED * ref); best, run = (0, 0), 0
+    for k in range(len(cnt)):
+        run = run + 1 if ok[k] else 0
+        if run and run > best[1] - best[0]: best = (k - run + 1, k + 1)
+    up = close(cnt >= PANEL_TOP_OCCUPIED * ref); top = best[1]
+    while top < len(cnt) and up[top]: top += 1
+    sel = z[(step >= best[0]) & (step < top)]
+    return float(np.percentile(sel, .5)), float(np.percentile(sel, 99.5))
+
+
 def _shroud(slices, z, dist):
     """Head enclosure: the highest stretch where the outline is wider than SHROUD_R (above SHROUD_FROM_M), at least
     SHROUD_MIN_M tall. A widening lower down with a narrow stretch above it (a neck or flange, like pole A's at
     TWR-001) is not the shroud; a thin lightning rod on top does not hide it."""
-    wide = np.array([s['z'] > SHROUD_FROM_M and s.get('r', 0) > SHROUD_R for s in slices])
+    wide = np.array([s['z'] > SHROUD_FROM_M and max(s.get('r', 0), s['reach']) > SHROUD_R for s in slices])
     if len(wide) >= 3:  # one narrow or empty slice inside the head does not break it
         wide = wide | (np.r_[False, wide[:-1]] & np.r_[wide[1:], False])
     hits = np.flatnonzero(wide)
@@ -287,7 +389,7 @@ def _shroud(slices, z, dist):
     while i > 0 and wide[i - 1]: i -= 1
     if (hits[-1] - i + 1) * SLICE_M < SHROUD_MIN_M: return None
     z0 = slices[i]['z'] - SLICE_M / 2
-    rs = [t['r'] for t in slices[i:] if t.get('r', 0) > SHROUD_R]
+    rs = [t['r'] for t in slices[i:] if t.get('r', 0) > SHROUD_R] or [t['reach'] for t in slices[i:] if t['reach'] > SHROUD_R]
     body = (z >= z0) & (dist > .3) & (dist < 1.0)  # dist: from the axis
     return {'z0': round(z0, 3), 'z1': round(float(np.percentile(z[body], 99.5)), 3) if body.sum() > 20 else None,
             'd': round(2 * float(np.median(rs)), 3)}

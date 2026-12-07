@@ -33,7 +33,7 @@ only partly scanned, pegs vs cables, small fittings fragmenting, and base cabine
 
 ### Out of scope (this version)
 
-Lattice towers · design values, tolerances and pass/fail · link to the canonical `assets` table ·
+Lattice towers · measured antenna facing (azimuth) · telling side-by-side panels in one sector apart · design values, tolerances and pass/fail · link to the canonical `assets` table ·
 CAD layer in the full-LiDAR Potree view · printed drawing sheets and DXF export · photogrammetry
 (COLMAP) models · automatic backfill of models built before this feature.
 
@@ -76,7 +76,9 @@ Two new tables (created at startup by `Base.metadata.create_all`; no migration s
 {"height": 15.63,
  "shaft": {"z0": 0, "z1": 13.4, "d_base": 0.671, "d_top": 0.414, "rms_mm": 5.1, "slices": 66},
  "lean": {"mm_per_m": 7.5, "direction_deg": 212, "uncertain": true},
- "shroud": {"z0": 13.4, "z1": 15.57, "d": 1.25},
+ "shroud": null,
+ "head": {"kind": "antennas", "z0": 13.42, "z1": 15.56, "rails": [14.75], "mast_d": 0.15},
+ "antennas": [{"bearing": 123.6, "distance": 0.50, "z0": 13.42, "z1": 15.55, "width": 0.45, "depth": 0.20, "facing": "assumed_radial"}],
  "collars": [{"z0": 11.07, "z1": 11.19, "projection": 0.22}],
  "attachments": [{"kind": "box", "z0": 5.95, "z1": 7.18, "bearing0": 300, "bearing1": 108, "depth": 0.36}],
  "runs": [{"kind": "pegs|cable", "bearing": 260, "z0": 0.4, "z1": 12.1, "offset": 0.11}],
@@ -123,7 +125,16 @@ Steps per structure (from the spike):
    within 1.2 m of the axis guess; keep centre, radius, inlier share, RMS, angular coverage.
 5. **Axis**: least-squares line through good slice centres → lean (mm/m) and direction.
 6. **Shaft**: robust linear taper of radius vs height over good slices below the shroud.
-7. **Shroud**: lowest height above 10 m where the fitted outline exceeds **0.5 m radius and stays
+7. **Head** (added 2026-12-07, fitter `monopole-2`): the highest stretch above 10 m where the points reach more than
+   0.5 m from the axis (a closed shroud, or antennas on a mast). If the head's points form separate lobes round the mast
+   (sectors), it is an **open head**: one antenna per lobe, with its bearing round the pole, distance from the axis and
+   bottom/top measured (bottom where its footprint holds half a typical step's points, top carried up while a fifth); the
+   thin mast through the head and the horizontal rails between the panels are drawn too. Which way a real panel *faces* is
+   not measured: in the scans its outline, the mounting pipe behind it and two scan passes blur together, and five fitting
+   methods tried on TWR-001 were off by 10–90°. So panels are drawn at a standard 0.45 × 0.20 m facing straight out
+   (`"facing": "assumed_radial"`). Two panels side by side in one sector count as one. On TWR-001 the positions repeat
+   within 1° and the heights within 1.5 cm when the seed moves 40 cm. Otherwise the head is a **closed shroud**:
+   **Shroud**: lowest height above 10 m where the fitted outline exceeds **0.5 m radius and stays
    above it for ≥ 0.5 m** (fixes pole A's neck); diameter = 90th percentile of distances.
 8. **Off-surface classification** in unrolled (angle, height) space (3° × 3 cm cells):
    vertical runs (one angle, ≥ 3 m, ≥ 40 % filled; pegs if periodic gaps, cable if continuous),
@@ -171,6 +182,7 @@ is `null` with a note; `changes` are still computed from `params`.
 | shaft base / top diameter | \|Δ\| > 20 mm (≈2× the repeatability measured on TWR-001) |
 | lean | \|Δ\| > 1.5 mm/m, or direction Δ > 20° while lean > 2 mm/m |
 | shroud | z0 or z1 moves > 0.10 m, or diameter Δ > 0.03 m |
+| antennas | matched by position round the pole within 15° (and overlapping heights): moved > 5° or bottom/top moved > 0.15 m → changed; unmatched → added / removed. Re-pointing on the same mount is not detected (facing not measured) |
 | collars | matched by height within 0.15 m; unmatched → added / removed |
 | attachments, runs | matched by height overlap and angle within 20°; unmatched → added / removed |
 | structure | new in this survey / not found in this survey |

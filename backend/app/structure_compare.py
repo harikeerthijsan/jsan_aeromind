@@ -14,6 +14,9 @@ THRESHOLDS = {  # TWR-001, same survey, seed moved 40 cm: height +-1 mm, diamete
     'shroud_d': 0.03,          # m
     'collar_z': 0.15,          # m, a collar this close in height is the same collar
     'bearing': 20.0,           # degrees, an attachment / run this close round the pole is the same one
+    'antenna_match': 15.0,     # degrees round the pole: an antenna within this of a previous one is the same antenna
+    'antenna_bearing': 5.0,    # degrees round the pole: moved (its facing is not measured, see app/structure_fit.py)
+    'antenna_z': 0.15,         # m: moved up or down
 }
 LEAN_HAS_DIRECTION = 2.0       # mm/m: a smaller lean has no meaningful direction
 
@@ -60,7 +63,7 @@ def _parts(out, item, key, prev, cur, same):
 def compare(prev, cur):
     """Changes from the previous fit's params to the current one's."""
     T = THRESHOLDS; out = []
-    top_ref = 'shroud' if cur.get('shroud') else 'shaft'
+    top_ref = 'shroud' if cur.get('shroud') else 'head' if cur.get('head') else 'shaft'
     _scalar(out, 'height', top_ref, prev.get('height'), cur.get('height'), T['height'])
     ps, cs = prev.get('shaft') or {}, cur.get('shaft') or {}
     for k in ('d_base', 'd_top'): _scalar(out, f'shaft.{k}', 'shaft', ps.get(k), cs.get(k), T['diameter'])
@@ -84,4 +87,17 @@ def compare(prev, cur):
            lambda p, c: abs(_angle(_mid(p), _mid(c))) if overlap(p, c) > 0 and abs(_angle(_mid(p), _mid(c))) <= T['bearing'] else None)
     _parts(out, 'run', 'runs', prev.get('runs'), cur.get('runs'),
            lambda p, c: abs(_angle(p['bearing'], c['bearing'])) if overlap(p, c) > 0 and abs(_angle(p['bearing'], c['bearing'])) <= T['bearing'] else None)
+    _antennas(out, prev.get('antennas') or [], cur.get('antennas') or [])
     return out
+
+
+def _antennas(out, prev, cur):
+    """Antennas matched by where they sit round the pole (and overlapping heights): moved ones changed, the rest added or removed."""
+    T = THRESHOLDS; overlap = lambda p, c: min(p['z1'], c['z1']) - max(p['z0'], c['z0'])
+    matched = _pair(prev, cur, lambda p, c: abs(_angle(p['bearing'], c['bearing'])) if overlap(p, c) > 0 and abs(_angle(p['bearing'], c['bearing'])) <= T['antenna_match'] else None)
+    for i, j in matched:
+        ref = f'antennas[{j}]'
+        _scalar(out, 'antenna.bearing', ref, prev[i]['bearing'], cur[j]['bearing'], T['antenna_bearing'], 'deg')
+        for k in ('z0', 'z1'): _scalar(out, f'antenna.{k}', ref, prev[i][k], cur[j][k], T['antenna_z'])
+    for j in sorted(set(range(len(cur))) - {j for _, j in matched}): out.append(_change('antenna', 'added', f'antennas[{j}]', None, cur[j]))
+    for i in sorted(set(range(len(prev))) - {i for i, _ in matched}): out.append(_change('antenna', 'removed', None, prev[i], None, previous_ref=f'antennas[{i}]'))
