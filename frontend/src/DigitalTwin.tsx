@@ -74,7 +74,7 @@ export default function DigitalTwin({site,inspections,assets,selected,onPick,onO
  const coverage=quality.registered_images!=null&&quality.images_total?quality.registered_images/quality.images_total:null;
  const realModel=!!model;
  // structures fitted in a LiDAR model: a clean CAD view, compared with the previous survey (StructurePanel.tsx)
- const st=useStructures(model),[cad,setCad]=useState(false),[compare,setCompare]=useState(false),[cloudOpacity,setCloudOpacity]=useState(.25),[selectedStructure,setSelectedStructure]=useState<number|null>(null);
+ const st=useStructures(model),[cad,setCad]=useState(false),[compare,setCompare]=useState(false),[cloudOpacity,setCloudOpacity]=useState(.1),[selectedStructure,setSelectedStructure]=useState<number|null>(null);
  useEffect(()=>{setSelectedStructure(null);setCompare(false)},[model?.id]);
  const structureView=st.data?.structures.find(v=>v.structure.id===selectedStructure)||null;
  const pickStructure=(id:number)=>{setCad(true);setSelectedRegistration(null);setSelectedStructure(id);setFocusRequest(v=>v+1)};
