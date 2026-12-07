@@ -26,6 +26,7 @@ GREEN_MARGIN = 8                # foliage: green channel above red and blue by m
 MIN_D_M, MAX_LEAN_MM_M = 0.15, 30.0   # thinner, or leaning more, is not a monopole (a lattice leg, a branch)
 FAILED_BELOW, PARTIAL_BELOW, LEAN_SEEN = 0.3, 0.5, 0.7   # shares of the shaft's heights: measured / seen all round
 FIND_CELL_M, FIND_MIN_M, FIND_MERGE_M = 0.25, 6.0, 1.5   # finding poles without seeds: tall narrow columns of points
+COLLAR_GAP_M = 0.25             # collars closer than this are one band (an equipment ring, not five collars)
 CELL_DEG, CELL_M = 3.0, 0.03    # unrolled surface cells for attachments
 OFF_MIN_M, OFF_MAX_M = 0.035, 0.6   # off the fitted surface: more than the noise, less than a neighbouring tree
 RUN_MIN_M = 3.0                 # pegs / cable: one bearing over at least this height
@@ -84,6 +85,24 @@ def fit(points, colors, seeds=None):
     for xy in (_find(P) if found else seeds):
         r = fit_one(points, P, np.asarray(xy, float))
         if r and not (found and r['status'] == 'failed'): out.append(r)
+    return _dedupe(out) if found else out
+
+
+def _dedupe(results):
+    """Two columns of one pole can both converge on it: keep the better fit (ok before partial, then more measured slices)."""
+    rank = lambda r: (r['status'] != 'ok', -r['params'].get('coverage', {}).get('usable_slices_pct', 0)); out = []
+    for r in sorted(results, key=rank):
+        if all(np.hypot(r['xy'][0] - q['xy'][0], r['xy'][1] - q['xy'][1]) > FIND_MERGE_M for q in out): out.append(r)
+    return sorted(out, key=results.index)
+
+
+def _merge_bands(bands):
+    """Collars closer than COLLAR_GAP_M are one band, sticking out as far as its widest part."""
+    out = []
+    for b in sorted(bands, key=lambda b: b['z0']):
+        if out and b['z0'] - out[-1]['z1'] < COLLAR_GAP_M:
+            out[-1] = {'z0': out[-1]['z0'], 'z1': max(out[-1]['z1'], b['z1']), 'projection': max(out[-1]['projection'], b['projection'])}
+        else: out.append(dict(b))
     return out
 
 
@@ -203,6 +222,7 @@ def _attachments(Q, z, c0, slope, taper, shaft_top):
         rows = np.flatnonzero(lab == k); m = on & (iz >= rows[0]) & (iz <= rows[-1]); proj = float(np.percentile(off[m], 90))
         taken |= on & (iz >= rows[0] - 3) & (iz <= rows[-1] + 3) & (off <= proj + .03)  # and its edges
         collars.append({'z0': round(float(np.percentile(z[m], 1)), 3), 'z1': round(float(np.percentile(z[m], 99)), 3), 'projection': round(proj, 3)})
+    collars = _merge_bands(collars)
     # vertical runs: one bearing (+-1 cell), spanning >= RUN_MIN_M once gaps up to 0.75 m are bridged
     col = ndimage.maximum_filter1d(cells(on & ~taken).astype(np.uint8), 3, axis=1, mode='wrap').astype(bool); spans = []
     for j in range(NA):

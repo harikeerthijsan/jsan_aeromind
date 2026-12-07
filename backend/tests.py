@@ -1821,3 +1821,13 @@ def test_structure_fit_geometry_members():
     assert box['type'] == 'box' and abs(box['center'][2] - (5 + 6.8)) < .1 and abs((box['bearing'] + 180) % 360 - 180) < 8  # faces north
     assert box['center'][1] > -2 + .3  # north of the pole
     cable = next(g for g in G if g['ref'] == 'runs[0]'); assert cable['type'] == 'polyline' and len(cable['points']) >= 2
+
+def test_structure_fit_merges_close_collars_and_duplicates():
+    """Bands a few cm apart are one band (an equipment ring, not five collars); two finds of one pole are one structure."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    assert sf._merge_bands([{'z0': 9.27, 'z1': 9.33, 'projection': .2}, {'z0': 9.5, 'z1': 9.56, 'projection': .35}, {'z0': 11.0, 'z1': 11.1, 'projection': .22}]) == \
+        [{'z0': 9.27, 'z1': 9.56, 'projection': .35}, {'z0': 11.0, 'z1': 11.1, 'projection': .22}]
+    a = {'xy': [0, 0], 'status': 'ok', 'params': {'coverage': {'usable_slices_pct': 90}}}; b = {'xy': [.08, .05], 'status': 'partial', 'params': {'coverage': {'usable_slices_pct': 60}}}
+    c = {'xy': [5, 0], 'status': 'ok', 'params': {'coverage': {'usable_slices_pct': 80}}}
+    assert sf._dedupe([b, a, c]) == [a, c]
