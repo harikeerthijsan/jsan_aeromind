@@ -6,10 +6,12 @@ fit(points, colors, seeds) -> one result per structure, in the cloud's local met
 params are the tracked values (heights above the ground at the base); geometry the members the viewer draws.
 The method slices the pole every 10 cm and fits a circle to each slice (RANSAC), then a line through the circle
 centres (lean) and through their radii (taper); a shroud is where the outline widens past SHROUD_R for good.
+What stands off the shaft is then sorted: ladders (rungs at a steady pitch), RRUs (radio-unit sized, near the head),
+collars, cables / pegs and other boxes; cabinets stand on the ground round the poles (fitter monopole-3).
 """
 import numpy as np
 
-FITTER_VERSION = 'monopole-2'   # bump whenever results can change: comparisons only use fits of one version
+FITTER_VERSION = 'monopole-3'   # bump whenever results can change: comparisons only use fits of one version
 
 NEAR_M = 6.0                    # ground level from the points within this distance of the base
 SLICE_M = 0.10                  # slice height
@@ -131,6 +133,7 @@ def fit(points, colors, seeds=None):
         if r['status'] == 'failed': continue
         cabs = _cabinets(points, bases[i], r['ground_z'], bases)
         r['params']['cabinets'] = [c for c in cabs if min(range(len(bases)), key=lambda j: np.linalg.norm(bases[i] + c['center'] - bases[j])) == i]
+        r['geometry'] += _cabinet_members(r)
     return out
 
 
@@ -241,8 +244,9 @@ def fit_one(all_points, P, xy, axis=None):
 
 def _members(params, c0, slope, ground, taper):
     """CAD members to draw, in the cloud's local metres. Each names the params item it draws ('ref'), so the viewer can
-    colour a member by its change. frustum: shaft / shroud; ring: collar; box: attachment (size = across, out, up; bearing
-    = the way it faces); polyline: pegs, cable, lightning rod."""
+    colour a member by its change. frustum: shaft / shroud; ring: collar; box: attachment, antenna, RRU (size = across,
+    out, up; bearing = the way it faces); polyline: pegs, cable, lightning rod, ladder rails and rungs. Cabinets are added
+    by fit() (_cabinet_members), once every pole is known."""
     at = lambda h: [*(c0 + slope * h).round(4).tolist(), round(ground + h, 4)]  # point on the axis, h above the ground
     out_at = lambda h, brg, d: [round(at(h)[0] + d * np.sin(np.radians(brg)), 4), round(at(h)[1] + d * np.cos(np.radians(brg)), 4), round(ground + h, 4)]
     rad = lambda h: float(np.polyval(taper, h)); sh = params['shaft']
@@ -273,7 +277,25 @@ def _members(params, c0, slope, ground, taper):
                   'size': [round(2 * (r + b['depth']) * np.sin(np.radians(min(span, 180)) / 2), 3), round(b['depth'], 3), round(b['z1'] - b['z0'], 3)]})
     for i, u in enumerate(params['runs']):
         G.append({'type': 'polyline', 'ref': f'runs[{i}]', 'points': [out_at(h, u['bearing'], rad(h) + u['offset']) for h in (u['z0'], u['z1'])]})
+    top = sh['z1']
+    for i, L in enumerate(params.get('ladders', [])):  # two rails and the rungs between them, in the ladder's plane
+        b = np.radians(L['bearing']); u, t = np.array([np.sin(b), np.cos(b)]), np.array([np.cos(b), -np.sin(b)])
+        on = lambda h, s: [round(at(h)[0] + (rad(min(h, top)) + L['offset']) * u[0] + s * L['width'] / 2 * t[0], 4),
+                           round(at(h)[1] + (rad(min(h, top)) + L['offset']) * u[1] + s * L['width'] / 2 * t[1], 4), round(ground + h, 4)]
+        steps = sorted({L['z0'], *(float(x) for x in np.arange(L['z0'], L['z1'], 1.0)), min(L['z1'], top), L['z1']})  # bends where the shaft ends
+        for s in (-1, 1): G.append({'type': 'polyline', 'ref': f'ladders[{i}]', 'points': [on(h, s) for h in steps]})
+        for h in np.arange(L['z0'] + L['rung_pitch'] / 2, L['z1'], L['rung_pitch']): G.append({'type': 'polyline', 'ref': f'ladders[{i}]', 'points': [on(h, -1), on(h, 1)]})
+    for i, R in enumerate(params.get('rrus', [])):
+        G.append({'type': 'box', 'ref': f'rrus[{i}]', 'center': out_at((R['z0'] + R['z1']) / 2, R['bearing'], R['distance']), 'bearing': R['bearing'],
+                  'size': [R['width'], R['depth'], round(R['z1'] - R['z0'], 3)]})
     return G
+
+
+def _cabinet_members(r):
+    """Cabinets as boxes standing on the ground (size = across, out, up; out along the long side)."""
+    return [{'type': 'box', 'ref': f'cabinets[{i}]', 'bearing': c['yaw'], 'size': c['size'],
+             'center': [round(r['xy'][0] + c['center'][0], 4), round(r['xy'][1] + c['center'][1], 4), round(r['ground_z'] + c['size'][2] / 2, 4)]}
+            for i, c in enumerate(r['params'].get('cabinets', []))]
 
 
 def _rung_windows(zz, xx, z_lo, z_hi):

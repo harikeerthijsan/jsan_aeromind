@@ -2254,3 +2254,21 @@ def test_structure_fit_cabinet_goes_to_the_nearer_pole():
     out = sf.fit(np.vstack([P1, P2]), np.vstack([C1, C2]), seeds=[(0, 0), (12, 0)])
     assert out[0]['params']['cabinets'] == [] and len(out[1]['params']['cabinets']) == 1
     assert np.hypot(out[1]['params']['cabinets'][0]['center'][0] + 3, out[1]['params']['cabinets'][0]['center'][1] - 1) < .1
+
+def test_structure_fit_new_members_and_version():
+    """Ladders (two rails and the rungs), RRUs and cabinets are drawn; each member names its item."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    assert sf.FITTER_VERSION == 'monopole-3'
+    cloud = _pole_cloud(np.random.default_rng(36), ladder=(190, .3, 11.5, .42, .17, .30), rrus=[(40, 10.8, 11.3, .3, .2)],
+                        cabinets=[(-3, 2, 1.0, 1.5, 1.8, 20)], ground_r=10)
+    r = sf.fit(*cloud, seeds=[(0, 0)])[0]; p, G = r['params'], r['geometry']
+    lad = [g for g in G if g['ref'] == 'ladders[0]']; L = p['ladders'][0]
+    assert all(g['type'] == 'polyline' for g in lad) and len(lad) >= 2 + int((L['z1'] - L['z0']) / L['rung_pitch']) - 1
+    rails = sorted((g for g in lad if abs(g['points'][0][2] - g['points'][-1][2]) > 5), key=lambda g: g['points'][0][0]); assert len(rails) == 2
+    assert abs(np.hypot(*np.subtract(rails[0]['points'][0][:2], rails[1]['points'][0][:2])) - L['width']) < .02
+    rru = [g for g in G if g['ref'] == 'rrus[0]']; assert len(rru) == 1 and rru[0]['type'] == 'box'
+    cab = [g for g in G if g['ref'] == 'cabinets[0]']; c = p['cabinets'][0]
+    assert len(cab) == 1 and cab[0]['type'] == 'box' and abs(cab[0]['center'][2] - (r['ground_z'] + c['size'][2] / 2)) < .02
+    assert np.hypot(cab[0]['center'][0] - r['xy'][0] - c['center'][0], cab[0]['center'][1] - r['xy'][1] - c['center'][1]) < .01
+    again = sf.fit(*cloud, seeds=[(0, 0)])[0]; assert again['params'] == p and again['geometry'] == G
