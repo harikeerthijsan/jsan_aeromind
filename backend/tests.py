@@ -2259,7 +2259,7 @@ def test_structure_fit_new_members_and_version():
     """Ladders (two rails and the rungs), RRUs and cabinets are drawn; each member names its item."""
     np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
     from app import structure_fit as sf
-    assert sf.FITTER_VERSION == 'monopole-3'
+    assert sf.FITTER_VERSION.startswith('monopole-')  # monopole-3 added these; see test_structure_fit_photogrammetry_noise
     cloud = _pole_cloud(np.random.default_rng(36), ladder=(190, .3, 11.5, .42, .17, .30), rrus=[(40, 10.8, 11.3, .3, .2)],
                         cabinets=[(-3, 2, 1.0, 1.5, 1.8, 20)], ground_r=10)
     r = sf.fit(*cloud, seeds=[(0, 0)])[0]; p, G = r['params'], r['geometry']
@@ -2474,3 +2474,15 @@ def test_fit_structures_worker_puts_a_photo_cloud_in_metres(tmp_path, monkeypatc
     to_metric = np.eye(4); to_metric[:3, :3] = S
     out = tasks.fit_structures({'cloud': 'm/dense/fused.ply', 'seeds': None, 'to_metric': to_metric.tolist()})
     assert len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
+
+def test_structure_fit_photogrammetry_noise():
+    """A photo-built cloud (3-4 cm noise): the same shaft values within the change thresholds, and a note; LiDAR-level noise
+    leaves the tolerances alone."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    assert sf.FITTER_VERSION == 'monopole-4'
+    for noise in (.03, .04):
+        r = sf.fit(*_pole_cloud(np.random.default_rng(41), noise=noise), seeds=[(0, 0)], noisy=True)[0]; p = r['params']
+        assert r['status'] == 'ok' and abs(p['height'] - 15.2) < .05 and abs(p['shaft']['d_base'] - .64) < .02 and abs(p['shaft']['d_top'] - .41) < .02
+        assert abs(p['lean']['mm_per_m'] - 4.0) < 1.5 and 'photogrammetry' in r['note']
+    r = sf.fit(*_pole_cloud(np.random.default_rng(41)), seeds=[(0, 0)], noisy=True)[0]; assert not r['note']  # 7 mm: nothing widened

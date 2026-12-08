@@ -468,7 +468,8 @@ def fit_structures(payload, progress=None):
         A = np.asarray(payload['to_metric'], float); P = np.asarray(P, float) @ A[:3, :3].T + A[:3, 3]
     colors = cloud['colors'] if cloud['colors'] is not None else np.full((len(P), 3), 128, np.uint8)  # grey: nothing counts as foliage
     progress and progress('fitting', 50, 'Fitting the structures')
-    return {'fitter_version': structure_fit.FITTER_VERSION, 'structures': plain(structure_fit.fit(P, colors, payload.get('seeds')))}
+    noisy = payload.get('to_metric') is not None  # photo-built: noisier than LiDAR
+    return {'fitter_version': structure_fit.FITTER_VERSION, 'structures': plain(structure_fit.fit(P, colors, payload.get('seeds'), noisy=noisy))}
 
 def plain(v):
     """numpy arrays/scalars inside dicts and lists -> JSON-friendly Python values."""

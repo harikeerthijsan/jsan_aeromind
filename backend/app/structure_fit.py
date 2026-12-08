@@ -11,7 +11,7 @@ collars, cables / pegs and other boxes; cabinets stand on the ground round the p
 """
 import numpy as np
 
-FITTER_VERSION = 'monopole-3'   # bump whenever results can change: comparisons only use fits of one version
+FITTER_VERSION = 'monopole-4'   # bump whenever results can change: comparisons only use fits of one version
 
 NEAR_M = 6.0                    # ground level from the points within this distance of the base
 SLICE_M = 0.10                  # slice height
@@ -23,6 +23,9 @@ R_MIN, R_MAX = 0.04, 0.8
 USABLE_FRAC, USABLE_COVER, USABLE_OFFSET_M = 0.3, 0.25, 0.08   # a slice that measures the shaft
 WELL_SEEN_COVER = 0.6           # ... seen from at least this share of the way around
 TAPER_OUTLIER_M = 0.02
+NOISE_REF_M = 0.012              # photo-built clouds (noisy=True): surface noise above this widens the tolerances in proportion (k,
+                                # see _noise). LiDAR clouds keep them as they are: their spread round a circle (20-27 mm on TWR-001:
+                                # many-sided poles, two scan passes) says little about their noise, so it is not measured there
 SHROUD_FROM_M, SHROUD_R, SHROUD_MIN_M = 10.0, 0.5, 0.5   # head enclosure: wider than 0.5 m for at least 0.5 m
 GREEN_MARGIN = 8                # foliage: green channel above red and blue by more than this
 MIN_D_M, MAX_LEAN_MM_M = 0.15, 30.0   # thinner, or leaning more, is not a monopole (a lattice leg, a branch)
@@ -118,14 +121,14 @@ def _bearing(v):
     return float(np.degrees(np.arctan2(v[0], v[1])) % 360)
 
 
-def fit(points, colors, seeds=None):
+def fit(points, colors, seeds=None, noisy=False):
     """Fit every structure in the cloud. seeds: base positions (local xy) to fit, each reported even when it is not a
     monopole (status 'failed'); None = find them, and keep only what fits (a tree trunk is not reported)."""
     points = np.asarray(points, float); colors = np.asarray(colors)
     keep = ~_foliage(colors); P = points[keep]
     found = seeds is None; out = []
     for xy in (_find(P) if found else seeds):
-        r = fit_one(points, P, np.asarray(xy, float))
+        r = fit_one(points, P, np.asarray(xy, float), noisy=noisy)
         if r and not (found and r['status'] == 'failed'): out.append(r)
     out = _dedupe(out) if found else out
     bases = [np.asarray(r['xy']) for r in out]
@@ -173,7 +176,21 @@ def _find(P):
     return out
 
 
-def fit_one(all_points, P, xy, axis=None):
+def _noise(Q, z, zmax):
+    """The cloud's surface noise (m): the spread of the points inside circles fitted to a few slices in the middle of the
+    pole (as a standard deviation). Inside only: cables, ladders and brackets stand outside the surface."""
+    out = []
+    for i, h in enumerate(np.linspace(.35, .6, 6) * zmax):
+        m = (z >= h) & (z < h + SLICE_M)
+        if m.sum() < 50: continue
+        g = circle(Q[m, :2], np.random.default_rng(100 + i), tol=.05)
+        if not g: continue
+        res = g['r'] - np.linalg.norm(Q[m, :2] - g['c'], axis=1); res = res[(res > 0) & (res < .1)]
+        if len(res) >= 15: out.append(1.4826 * float(np.median(res)))
+    return float(np.median(out)) if out else 0.0
+
+
+def fit_one(all_points, P, xy, axis=None, k=1.0, noisy=False):
     """One monopole near xy. all_points (with foliage) give the ground; P (foliage removed) the structure.
     Two passes: the first finds the axis from a guess; the second (axis = (c0, slope) of the first) takes the points and
     slices around that axis, so the result does not depend on where the seed was (another survey's photos are elsewhere)."""
@@ -185,17 +202,18 @@ def fit_one(all_points, P, xy, axis=None):
     if len(Q) < 200: return None
     if axis is None:  # first pass: a vertical axis through the middle of the pole, below any head equipment
         zmax = float(np.percentile(z, 99.9)); band = (z > .35 * zmax) & (z < .6 * zmax)
+        k = max(1.0, _noise(Q, z, zmax) / NOISE_REF_M) if noisy else 1.0  # tolerances for a photo-built cloud's noise
         g = circle(Q[band, :2], np.random.default_rng(0), tol=.03) if band.sum() >= 20 else None
         ac0, aslope = (g['c'] if g else np.asarray(xy, float)), np.zeros(2)
     else: ac0, aslope = axis
     on_axis = lambda h: ac0 + np.multiply.outer(np.asarray(h, float), aslope)
     keep = np.linalg.norm(Q[:, :2] - on_axis(z), axis=1) < SEARCH_M; Q, z = Q[keep], z[keep]
     dist = np.linalg.norm(Q[:, :2] - on_axis(z), axis=1); ctr = ac0
-    top = float(np.percentile(z[dist < 1.0], 99.95))
+    top = float(np.percentile(z[dist < 1.0], 99.95)) - (2 * k * NOISE_REF_M if k > 1 else 0.0)  # a noisy cloud's highest points stand out by its noise
     slices = []
     for i, z0 in enumerate(np.arange(0, top, SLICE_M)):
         m = (z >= z0) & (z < z0 + SLICE_M)  # each slice its own random draws: the same slice gives the same circle
-        f = circle(Q[m, :2], np.random.default_rng(i)) if m.sum() >= 20 else None
+        f = circle(Q[m, :2], np.random.default_rng(i), tol=CIRCLE_TOL_M * k) if m.sum() >= 20 else None
         reach = float(np.percentile(dist[m], 90)) if m.sum() >= 20 else 0.0  # how far it sticks out: a shroud, or antennas
         slices.append({'z': float(z0 + SLICE_M / 2), 'n': int(m.sum()), 'reach': reach, **({k: f[k] for k in ('r', 'frac', 'rms', 'cover')} | {'c': f['c']} if f else {})})
     shroud = _shroud(slices, z, dist)
@@ -218,18 +236,19 @@ def fit_one(all_points, P, xy, axis=None):
     # lines through the slices (Theil-Sen: the median of pairwise slopes, so one or two slices more or less -- a hedge
     # at the foot, an occluded side -- do not tilt them; least squares did, by 2 cm of base diameter at TWR-001)
     (sx, ix), (sy, iy) = _line(zs, cs[:, 0]), _line(zs, cs[:, 1]); slope, c0 = np.array([sx, sy]), np.array([ix, iy])  # axis: c0 + slope * z
-    if axis is None: return fit_one(all_points, P, c0, axis=(c0, slope))  # again, around the axis just found
-    p = np.array(_line(zs, rs)); res = rs - np.polyval(p, zs); res = res[np.abs(res) < TAPER_OUTLIER_M]
+    if axis is None: return fit_one(all_points, P, c0, axis=(c0, slope), k=k)  # again, around the axis just found
+    p = np.array(_line(zs, rs)); res = rs - np.polyval(p, zs); res = res[np.abs(res) < TAPER_OUTLIER_M * k]
     d_base, lean = 2 * float(np.polyval(p, 0)), float(np.hypot(*slope)) * 1000
     if d_base < MIN_D_M: return failed(f'its shaft is only {d_base * 1000:.0f} mm across')
     if lean > MAX_LEAN_MM_M: return failed(f'its axis leans {lean:.0f} mm/m')
-    ladders, on_ladder = _ladders(Q, z, c0, slope, p, top if head and head['kind'] == 'antennas' else shaft_top, shaft_top)  # not into a shroud
-    rrus, on_rru = _rrus(Q, z, c0, slope, p, shaft_top, head, antennas, exclude=on_ladder)
-    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top, exclude=on_ladder | on_rru)
+    ladders, on_ladder = _ladders(Q, z, c0, slope, p, top if head and head['kind'] == 'antennas' else shaft_top, shaft_top, nk=k)  # not into a shroud
+    rrus, on_rru = _rrus(Q, z, c0, slope, p, shaft_top, head, antennas, exclude=on_ladder, nk=k)
+    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top, exclude=on_ladder | on_rru, nk=k)
     well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
     seen = len(well) / max(len(shaft_slices), 1); notes = []
     if seen < PARTIAL_BELOW: notes.append(f'only {seen:.0%} of its heights were seen from at least {WELL_SEEN_COVER:.0%} of the way round')
     if seen < LEAN_SEEN: notes.append('lean uncertain')
+    if k > 1.5: notes.append(f'cloud noise \u00b1{k * NOISE_REF_M * 1000:.0f} mm (photogrammetry): thin parts may be missing')
     params = {'height': round(top, 3),
               'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(d_base, 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
@@ -318,7 +337,7 @@ def _rung_windows(zz, xx, z_lo, z_hi):
     return out
 
 
-def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
+def _ladders(Q, z, c0, slope, taper, head_top, shaft_top, nk=1.0):
     """Climbing ladders, looked at face-on from every bearing (LADDER_STEP_DEG apart) over the shaft: within LADDER_HALF_M
     either side and up to LADDER_OFF_M off the surface, rows that fill the width (rungs) repeating every LADDER_PITCH_M
     over at least LADDER_MIN_M of height (_rung_windows). Rail to rail is the width of the rung rows. A ladder also has
@@ -329,12 +348,13 @@ def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
     Returns (ladders, mask of their points)."""
     a = Q[:, :2] - (c0 + np.outer(z, slope)); r_s = np.polyval(taper, np.minimum(z, shaft_top))
     off = np.linalg.norm(a, axis=1) - r_s; mask = np.zeros(len(z), bool)
-    base = np.flatnonzero((z > .3) & (z < shaft_top - .05) & (off > LADDER_OFF_M[0]) & (off < LADDER_OFF_M[1]))
+    lo_off = LADDER_OFF_M[0] * nk  # nearer than this is the shaft's own surface (its noise, a second scan pass)
+    base = np.flatnonzero((z > .3) & (z < shaft_top - .05) & (off > lo_off) & (off < LADDER_OFF_M[1]))
     if len(base) < 100: return [], mask
     A, Z, R = a[base], z[base], r_s[base]; frame = lambda b: (np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]), np.array([np.cos(np.radians(b)), -np.sin(np.radians(b))]))
     # a ladder is flat: in front of the shaft, its points stand LADDER_OFF_M out along the bearing at every point across (the
     # shaft's sides curve away, so a wide window looking for rungs does not take in half the pole)
-    slab = lambda yy, xx: (np.abs(xx) < LADDER_HALF_M) & (yy - R > LADDER_OFF_M[0]) & (yy - R < LADDER_OFF_M[1])
+    slab = lambda yy, xx: (np.abs(xx) < LADDER_HALF_M) & (yy - R > lo_off) & (yy - R < LADDER_OFF_M[1])
     cands = []
     for b in np.arange(0, 360, LADDER_STEP_DEG):
         u, t = frame(b); xx = A @ t; m = slab(A @ u, xx)
@@ -351,12 +371,14 @@ def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
             u, t = frame(b); xx, yy = A @ t, A @ u; m = slab(yy, xx) & (Z >= w0) & (Z <= w1)
             row = ((Z[m] - w0) / CELL_M).astype(int); cnt = np.bincount(row, minlength=int((w1 - w0) / CELL_M) + 1)
             rung = np.isin(row, np.flatnonzero(cnt > np.percentile(cnt, 75)))
+            if rung.sum() < 20: break
             lo, hi = np.percentile(xx[m][rung], [3, 97]); dist = float(np.median(yy[m][rung]))
             b = (b + np.degrees(np.arctan2((lo + hi) / 2, dist))) % 360
+        if rung.sum() < 20: continue
         u, t = frame(b); xx, yy = A @ t, A @ u; width = float(hi - lo) - .03
         if not LADDER_W_M[0] <= width <= LADDER_W_M[1] or any(abs((b - q + 180) % 360 - 180) < 40 for q in taken): continue
         # rails in most rows and rungs filling the width: scan-line stripes and clamps on a cable are sparse between their rows
-        m = (np.abs(xx) < width / 2 + .03) & (yy - R > LADDER_OFF_M[0]) & (yy - R < LADDER_OFF_M[1]) & (Z >= w0) & (Z <= w1)
+        m = (np.abs(xx) < width / 2 + .03) & (yy - R > lo_off) & (yy - R < LADDER_OFF_M[1]) & (Z >= w0) & (Z <= w1)
         rows, cols = int((w1 - w0) / CELL_M) + 1, int((width + .06) / .02) + 1; occ = np.zeros((rows, cols), bool)
         occ[((Z[m] - w0) / CELL_M).astype(int).clip(0, rows - 1), ((xx[m] + width / 2 + .03) / .02).astype(int).clip(0, cols - 1)] = True
         fill = occ.mean(1); pitches = [p for *_, p in win]
@@ -375,7 +397,7 @@ def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
         if z1 >= shaft_top - .3 and up.sum() >= 20:  # on up through an open head, while never 0.5 m without points
             zu = np.sort(z[up]); gaps = np.flatnonzero(np.diff(np.r_[z1, zu]) > .5); stop = gaps[0] if len(gaps) else len(zu)
             if stop: z1 = float(zu[stop - 1])
-        m = (np.abs(a @ t) < width / 2 + .05) & (np.abs(a @ u - dist) < .12) & (z >= z0) & (z <= z1) & (off > OFF_MIN_M)
+        m = (np.abs(a @ t) < width / 2 + .05) & (np.abs(a @ u - dist) < .12) & (z >= z0) & (z <= z1) & (off > OFF_MIN_M * nk)
         mask |= m; taken += [b0, b]
         out.append({'bearing': round(float(b), 1), 'z0': round(float(z0), 3), 'z1': round(float(z1), 3), 'width': round(width, 3),
                     'offset': round(dist - float(np.median(r_s[m])), 3), 'rung_pitch': round(float(np.median(pitches)), 3)})
@@ -392,7 +414,7 @@ def _unit(pts_a, z_, b, r_surface=None):
     return {'width': float(np.ptp(np.percentile(ac, [2, 98]))), 'height': float(np.ptp(np.percentile(z_, [1, 99]))), 'depth': out, 'distance': dist}
 
 
-def _rrus(Q, z, c0, slope, taper, shaft_top, head, antennas, exclude):
+def _rrus(Q, z, c0, slope, taper, shaft_top, head, antennas, exclude, nk=1.0):
     """Remote radio units, by size (RRU_SIDES_M, RRU_H_M), wherever they hang:
     - on the shaft (TWR-001's pole A has a ring of them under its antennas, pole B two lower down): in the unrolled surface,
       blobs whose front stands RRU_DEEP_M off it. Units touching in a ring are cut where the outline dips between them
@@ -405,7 +427,7 @@ def _rrus(Q, z, c0, slope, taper, shaft_top, head, antennas, exclude):
     off = d - r_s; brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360; mask = np.zeros(len(z), bool); out = []
     sized = lambda s: RRU_SIDES_M[0] <= min(s['width'], s['depth']) and max(s['width'], s['depth']) <= RRU_SIDES_M[1] and RRU_H_M[0] <= s['height'] <= RRU_H_M[1]
     circ = lambda v: float(np.degrees(np.angle(np.exp(1j * np.radians(v)).mean())) % 360)
-    sh = (z > max(.3, shaft_top - RRU_NEAR_HEAD_M)) & (z < shaft_top - .05) & (off > OFF_MIN_M) & (off < OFF_MAX_M) & ~exclude
+    sh = (z > max(.3, shaft_top - RRU_NEAR_HEAD_M)) & (z < shaft_top - .05) & (off > OFF_MIN_M * nk) & (off < OFF_MAX_M) & ~exclude
     NA, NZ = int(360 / CELL_DEG), int(shaft_top / CELL_M) + 1
     ia = (brg / CELL_DEG).astype(int) % NA; iz = np.clip((z / CELL_M).astype(int), 0, NZ - 1)
     deep = sh & (off > RRU_DEEP_M); img = np.zeros((NZ, NA), int); np.add.at(img, (iz[deep], ia[deep]), 1); occ = img >= 2
@@ -508,7 +530,7 @@ def _cabinets(points, base, ground, poles):
     return sorted(out, key=lambda x: np.hypot(*x['center']))
 
 
-def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):
+def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None, nk=1.0):
     """What sticks out of the shaft, read from the unrolled surface (bearing x height cells, foliage already removed):
     vertical runs (climbing pegs: regular gaps; cables: continuous), collars (all the way round) and the rest as boxes
     that touch the surface (a blob floating away from it is a branch, not equipment). exclude: points already explained
@@ -516,7 +538,7 @@ def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):
     from scipy import ndimage
     a = Q[:, :2] - (c0 + np.outer(z, slope)); off = np.linalg.norm(a, axis=1) - np.polyval(taper, z)
     brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360
-    on = (z > .3) & (z < shaft_top - .05) & (off > OFF_MIN_M) & (off < OFF_MAX_M)
+    on = (z > .3) & (z < shaft_top - .05) & (off > OFF_MIN_M * nk) & (off < OFF_MAX_M)  # nk: the cloud's noise factor (fit_one's k)
     if exclude is not None: on &= ~exclude
     NA, NZ = int(360 / CELL_DEG), int(shaft_top / CELL_M) + 1
     ia = (brg / CELL_DEG).astype(int) % NA; iz = np.clip((z / CELL_M).astype(int), 0, NZ - 1)
@@ -563,7 +585,7 @@ def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):
         cl = np.argwhere(lab == k)
         if len(cl) < BOX_MIN_CELLS: continue
         m = left & np.isin(cell_of, cl[:, 0] * NA + cl[:, 1])
-        if m.sum() < BOX_MIN_POINTS or (off[m] < BOX_TOUCH_M).sum() < BOX_TOUCH_POINTS: continue
+        if m.sum() < BOX_MIN_POINTS or (off[m] < BOX_TOUCH_M * nk).sum() < BOX_TOUCH_POINTS: continue
         j0, j1 = cl[:, 1].min(), cl[:, 1].max() + 1
         boxes.append({'kind': 'box', 'z0': round(float(np.percentile(z[m], 1)), 3), 'z1': round(float(np.percentile(z[m], 99)), 3),
                       'bearing0': round(float(((j0 + shift) * CELL_DEG) % 360), 1), 'bearing1': round(float(((j1 + shift) * CELL_DEG) % 360), 1),
