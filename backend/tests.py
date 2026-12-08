@@ -1675,13 +1675,18 @@ def test_antennas_on_a_mast_head_are_boxed_on_their_panels():
 # ---------- structure fitter (worker side): synthetic LiDAR monopoles ----------
 def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shroud=(12.1, 15.2, 1.18), neck=None, collar=None,
                 box=None, pegs_at=None, cable_at=None, finial=None, antennas=None, rails=(), mast_d=.18, scanned_deg=360, bush=False, centre=(0., 0.),
-                noise=.007, density=4000):
+                noise=.007, density=4000, ladder=None, rrus=(), cabinets=(), fence=None, ground_r=6.0):
     """LiDAR-like monopole on flat ground: points on a leaning tapered shaft (+ the parts asked for) -> (points Nx3, colors Nx3).
     shroud=(z0, z1, diameter); neck=(z0, z1, diameter); collar=(z, projection); box=(z0, z1, angle0, angle1, depth) with
     angles in degrees counter-clockwise from east; pegs_at=(angle, z0, z1, spacing); cable_at=(angle, z0, z1);
     finial = top of a thin rod on the head. antennas = [(azimuth, z0, z1, width, depth, distance)] panels on an open head
     (azimuth: compass bearing the face points to; distance: axis to panel centre), on a thin mast (mast_d) from the lowest
-    panel to the top, with horizontal rails joining the panel backs at the heights in rails."""
+    panel to the top, with horizontal rails joining the panel backs at the heights in rails.
+    The newer parts take compass bearings (0 = north, clockwise) and positions in metres east / north of the base:
+    ladder=(bearing, z0, z1, width, offset, pitch): two rails `offset` off the surface, rungs every pitch;
+    rrus=[(bearing, z0, z1, width, depth)]: boxes against the surface; cabinets=[(e, n, width, length, height, yaw)] on the
+    ground, yaw = bearing of the length side; fence=(corners, height, gaps): posts every 2.5 m and mesh panels round the
+    corners, minus gaps [(side, from, to)] (side i runs from corner i to the next); ground_r: radius of the ground disc."""
     import numpy as np
     np_ = np; c0 = np_.asarray(centre, float); s = np_.asarray(lean, float)
     top_shaft = shroud[0] if shroud else min(a[1] for a in antennas) if antennas else height
@@ -1728,8 +1733,38 @@ def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shr
     if cable_at:
         a, z0, z1 = cable_at; n = int(4000 * (z1 - z0)); z = rng.uniform(z0, z1, n)
         parts.append(ring_pts(z, rad(z) + .10 + rng.normal(0, .015, n), np_.full(n, np_.radians(a)) + rng.normal(0, .03, n)))
+    out_of = lambda b: np_.array([np_.sin(np_.radians(b)), np_.cos(np_.radians(b))])  # compass bearing -> unit vector
+    def rod(p0, p1, r, n):  # points on a thin tube from p0 to p1
+        f = rng.uniform(0, 1, n); a = np_.asarray(p1, float) - p0; L = np_.linalg.norm(a); a = a / L
+        e1 = np_.cross(a, [0, 0, 1.]) if abs(a[2]) < .9 else np_.array([1., 0, 0]); e1 /= np_.linalg.norm(e1); e2 = np_.cross(a, e1)
+        th = rng.uniform(0, 2 * np_.pi, n); return np_.asarray(p0, float) + np_.outer(f * L, a) + r * (np_.outer(np_.cos(th), e1) + np_.outer(np_.sin(th), e2))
+    def block(centre_xy, u, z0, w, d, h):  # closed box: across w, out d (along u), up h; u horizontal unit vector
+        t = np_.array([u[1], -u[0]]); pts = []
+        for area, sample in [(w * h, lambda n: (rng.uniform(-w / 2, w / 2, n), rng.choice([-d / 2, d / 2], n), rng.uniform(0, h, n))),
+                             (d * h, lambda n: (rng.choice([-w / 2, w / 2], n), rng.uniform(-d / 2, d / 2, n), rng.uniform(0, h, n))),
+                             (w * d, lambda n: (rng.uniform(-w / 2, w / 2, n), rng.uniform(-d / 2, d / 2, n), np_.full(n, h)))]:
+            a, b, z = sample(max(int(density * 2 * area), 50)); pts.append(np_.c_[np_.asarray(centre_xy) + np_.outer(a, t) + np_.outer(b, u), z0 + z])
+        return np_.vstack(pts)
+    if ladder:
+        b, z0, z1, w, off, pitch = ladder; u = out_of(b); t = np_.array([u[1], -u[0]]); top_r = rad(min(z1, top_shaft))
+        foot = lambda z, side: [*(c0 + z * s + (rad(min(z, top_shaft)) + off) * u + side * w / 2 * t), z]
+        for side in (-1, 1): parts.append(rod(foot(z0, side), [*(c0 + z1 * s + (top_r + off) * u + side * w / 2 * t), z1], .025, int(density * .16 * (z1 - z0))))
+        for z in np_.arange(z0 + pitch / 2, z1, pitch): parts.append(rod(foot(z, -1), foot(z, 1), .015, int(density * .1 * w) + 40))
+    for b, z0, z1, w, d in rrus:
+        u = out_of(b); zm = (z0 + z1) / 2; parts.append(block(c0 + zm * s + (rad(zm) + d / 2 + .01) * u, u, z0, w, d, z1 - z0))
+    for e, n_, w, l, h, yaw in cabinets:  # length along the yaw bearing: 'out' is the length here
+        parts.append(block(c0 + [e, n_], out_of(yaw), 0.0, w, l, h))
+    if fence:
+        corners, fh, gaps = fence; corners = [np_.asarray(c, float) + c0 for c in corners]
+        for i, p0 in enumerate(corners):
+            p1 = corners[(i + 1) % len(corners)]; L = float(np_.linalg.norm(p1 - p0)); a = (p1 - p0) / L
+            open_ = [(g0, g1) for side, g0, g1 in gaps if side == i]; shut = lambda x: ~np_.any([(x >= g0) & (x <= g1) for g0, g1 in open_], axis=0) if open_ else np_.ones_like(x, bool)
+            for x in np_.arange(0, L, 2.5):
+                if shut(np_.array([x]))[0]: parts.append(rod([*(p0 + x * a), 0.], [*(p0 + x * a), fh], .03, int(density * .2 * fh)))
+            x = rng.uniform(0, L, int(400 * L * fh)); x = x[shut(x)]; z = rng.uniform(.05, fh, len(x))
+            parts.append(np_.c_[p0 + np_.outer(x, a), z])
     P = np_.vstack(parts); P += rng.normal(0, noise, P.shape); C = np_.full((len(P), 3), 150, np_.uint8)
-    n = 25000; r = 6 * np_.sqrt(rng.uniform(0, 1, n)); th = rng.uniform(0, 2 * np_.pi, n)  # ground disc
+    n = int(25000 * (ground_r / 6) ** 2); r = ground_r * np_.sqrt(rng.uniform(0, 1, n)); th = rng.uniform(0, 2 * np_.pi, n)  # ground disc
     G = np_.c_[c0 + np_.c_[r * np_.cos(th), r * np_.sin(th)], rng.normal(0, noise, n)]; P = np_.vstack([P, G]); C = np_.vstack([C, np_.full((n, 3), 120, np_.uint8)])
     if bush:
         n = 20000; B = np_.c_[c0 + [.8, .2] + rng.normal(0, .35, (n, 2)), rng.uniform(.5, 3, n)]
@@ -2131,3 +2166,30 @@ def test_structure_compare_antennas():
     assert _kinds(compare(base, with_ants((1, 'z0', 13.36)))) == {('antenna.z0', 'changed')}
     c = compare(base, with_ants((1, 'bearing', 200.0))); assert _kinds(c) == {('antenna', 'added'), ('antenna', 'removed')}  # 50 deg on: another antenna
     c = compare(base, _params(shroud=None, head=head, antennas=ants[:1])); assert _kinds(c) == {('antenna', 'removed')} and c[0]['previous_ref'] == 'antennas[1]'
+
+def _brg_diff(a, b): return abs((a - b + 180) % 360 - 180)
+
+def test_structure_fit_ladder():
+    """A climbing ladder (two rails, rungs every 30 cm) is one ladder, not a cable run along it (TWR-001's were cables)."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(20), ladder=(190, .3, 11.5, .42, .17, .30)), seeds=[(0, 0)])[0]['params']
+    assert len(p['ladders']) == 1; L = p['ladders'][0]
+    assert _brg_diff(L['bearing'], 190) < 5 and abs(L['z0'] - .3) < .15 and abs(L['z1'] - 11.5) < .15
+    assert abs(L['width'] - .42) < .08 and abs(L['offset'] - .17) < .05 and abs(L['rung_pitch'] - .30) < .03
+    assert not [r for r in p['runs'] if _brg_diff(r['bearing'], 190) < 20] and not p['attachments']
+
+def test_structure_fit_cable_is_not_a_ladder():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(21), cable_at=(105, 2.9, 10.5), pegs_at=(260, .5, 10.5, .30)), seeds=[(0, 0)])[0]['params']
+    assert p['ladders'] == [] and {r['kind'] for r in p['runs']} == {'pegs', 'cable'}
+
+def test_structure_fit_ladder_into_open_head():
+    """TWR-001's pole C: the ladder carries on up between the antennas to the top."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    ants = [(30, 13.0, 15.2, .45, .2, .55), (150, 13.0, 15.2, .45, .2, .55), (270, 13.0, 15.2, .45, .2, .55)]
+    p = sf.fit(*_pole_cloud(np.random.default_rng(22), height=15.4, shroud=None, antennas=ants, ladder=(210, .3, 15.0, .42, .17, .30)), seeds=[(0, 0)])[0]['params']
+    assert len(p['ladders']) == 1 and abs(p['ladders'][0]['z1'] - 15.0) < .2 and _brg_diff(p['ladders'][0]['bearing'], 210) < 5
+    assert len(p['antennas']) == 3

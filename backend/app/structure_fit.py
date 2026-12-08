@@ -40,6 +40,18 @@ OFF_MIN_M, OFF_MAX_M = 0.035, 0.6   # off the fitted surface: more than the nois
 RUN_MIN_M = 3.0                 # pegs / cable: one bearing over at least this height
 COLLAR_COVER = 0.45             # collar: sticks out round at least this share of the circumference
 BOX_MIN_CELLS, BOX_MIN_POINTS, BOX_TOUCH_M, BOX_TOUCH_POINTS = 12, 60, 0.08, 20
+LADDER_OFF_M = (0.06, 0.40)     # a ladder stands this far off the surface (nearer is the shaft's own second scan pass, striped by
+                                # the scan lines like rungs)
+LADDER_HALF_M = 0.35            # looked at face-on this far either side of a bearing
+LADDER_STEP_DEG = 3.0           # bearings looked from
+LADDER_W_M = (0.22, 0.65)       # rail to rail
+LADDER_MIN_M = 2.0              # rungs over at least this height (antennas are as wide, but only up in the head)
+LADDER_PITCH_M = (0.22, 0.42)   # rung spacing
+LADDER_WIN_M = 2.0              # rungs are judged in windows this tall (a ladder may be seen well only in parts)
+LADDER_RUNGS = 0.3              # autocorrelation at the pitch, and its lead over half the pitch: a regular rhythm
+LADDER_RAIL_GAP_M = 1.0         # rails followed up and down across gaps up to this
+LADDER_FILL = (0.25, 0.6)       # share of the width holding points: in most rows (rails), in the fullest tenth (rungs)
+LADDER_PITCH_SPREAD_M = 0.04    # the rung pitch is the same all the way up (clamps and scan stripes drift)
 
 
 def _foliage(colors):
@@ -188,7 +200,8 @@ def fit_one(all_points, P, xy, axis=None):
     d_base, lean = 2 * float(np.polyval(p, 0)), float(np.hypot(*slope)) * 1000
     if d_base < MIN_D_M: return failed(f'its shaft is only {d_base * 1000:.0f} mm across')
     if lean > MAX_LEAN_MM_M: return failed(f'its axis leans {lean:.0f} mm/m')
-    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top)
+    ladders, on_ladder = _ladders(Q, z, c0, slope, p, top if head and head['kind'] == 'antennas' else shaft_top, shaft_top)  # not into a shroud
+    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top, exclude=on_ladder)
     well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
     seen = len(well) / max(len(shaft_slices), 1); notes = []
     if seen < PARTIAL_BELOW: notes.append(f'only {seen:.0%} of its heights were seen from at least {WELL_SEEN_COVER:.0%} of the way round')
@@ -197,7 +210,7 @@ def fit_one(all_points, P, xy, axis=None):
               'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(d_base, 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
               'lean': {'mm_per_m': round(lean, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < LEAN_SEEN)},
-              'shroud': shroud, 'head': head, 'antennas': antennas, 'collars': collars, 'attachments': boxes, 'runs': runs,
+              'shroud': shroud, 'head': head, 'antennas': antennas, 'ladders': ladders, 'collars': collars, 'attachments': boxes, 'runs': runs,
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
@@ -242,14 +255,100 @@ def _members(params, c0, slope, ground, taper):
     return G
 
 
-def _attachments(Q, z, c0, slope, taper, shaft_top):
+def _rung_windows(zz, xx, z_lo, z_hi):
+    """Heights where rungs repeat, read face-on: per 3 cm row, how many 2 cm steps across hold points (a rung fills the
+    width, the rails only its edges). In LADDER_WIN_M windows the profile, less its 0.6 m running mean, must correlate with
+    itself at a pitch in LADDER_PITCH_M and clearly more than at half that pitch: regular, not merely lumpy.
+    Returns [(z0, z1, pitch)] of the windows that have rungs."""
+    from scipy import ndimage
+    rows, cols = int((z_hi - z_lo) / CELL_M) + 1, int(2 * LADDER_HALF_M / .02) + 1
+    occ = np.zeros((rows, cols), bool); occ[((zz - z_lo) / CELL_M).astype(int).clip(0, rows - 1), ((xx + LADDER_HALF_M) / .02).astype(int).clip(0, cols - 1)] = True
+    cov = occ.sum(1).astype(float); W = int(LADDER_WIN_M / CELL_M); out = []
+    lags = np.arange(int(LADDER_PITCH_M[0] / CELL_M), int(LADDER_PITCH_M[1] / CELL_M) + 1)
+    for s0 in range(0, max(rows - W, 0) + 1, W // 4):
+        s = cov[s0:s0 + W]; s = s - ndimage.uniform_filter1d(s, int(.6 / CELL_M), mode='nearest'); den = (s ** 2).sum()
+        if len(s) < W or den == 0: continue
+        ac = np.array([1.0] + [(s[:-L] * s[L:]).sum() / den for L in range(1, lags[-1] + 2)]); i = int(lags[np.argmax(ac[lags])])
+        if ac[i] < LADDER_RUNGS or ac[i] - ac[i // 2] < LADDER_RUNGS: continue
+        y0, y1, y2 = ac[i - 1], ac[i], ac[i + 1]; frac = .5 * (y0 - y2) / (y0 - 2 * y1 + y2) if y0 - 2 * y1 + y2 else 0.0  # between lags
+        out.append((z_lo + s0 * CELL_M, z_lo + (s0 + W) * CELL_M, (i + frac) * CELL_M))
+    return out
+
+
+def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
+    """Climbing ladders, looked at face-on from every bearing (LADDER_STEP_DEG apart) over the shaft: within LADDER_HALF_M
+    either side and up to LADDER_OFF_M off the surface, rows that fill the width (rungs) repeating every LADDER_PITCH_M
+    over at least LADDER_MIN_M of height (_rung_windows). Rail to rail is the width of the rung rows. A ladder also has
+    rails in most rows and the same pitch all the way (LADDER_FILL, LADDER_PITCH_SPREAD_M): on TWR-001 the scanner's own
+    stripes and the clamps of a cable bundle repeat too, but sparsely and with a drifting pitch; pegs are narrow; a box
+    has no rhythm. From the first and last rung the rails are followed down and up (TWR-001's pole C shows rungs only near
+    the top, its rails further) and on up through an open head (head_top) along the ladder's own line.
+    Returns (ladders, mask of their points)."""
+    a = Q[:, :2] - (c0 + np.outer(z, slope)); r_s = np.polyval(taper, np.minimum(z, shaft_top))
+    off = np.linalg.norm(a, axis=1) - r_s; mask = np.zeros(len(z), bool)
+    base = np.flatnonzero((z > .3) & (z < shaft_top - .05) & (off > LADDER_OFF_M[0]) & (off < LADDER_OFF_M[1]))
+    if len(base) < 100: return [], mask
+    A, Z, R = a[base], z[base], r_s[base]; frame = lambda b: (np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]), np.array([np.cos(np.radians(b)), -np.sin(np.radians(b))]))
+    # a ladder is flat: in front of the shaft, its points stand LADDER_OFF_M out along the bearing at every point across (the
+    # shaft's sides curve away, so a wide window looking for rungs does not take in half the pole)
+    slab = lambda yy, xx: (np.abs(xx) < LADDER_HALF_M) & (yy - R > LADDER_OFF_M[0]) & (yy - R < LADDER_OFF_M[1])
+    cands = []
+    for b in np.arange(0, 360, LADDER_STEP_DEG):
+        u, t = frame(b); xx = A @ t; m = slab(A @ u, xx)
+        if m.sum() < 100: continue
+        win = _rung_windows(Z[m], xx[m], .3, shaft_top)
+        if win: cands.append((-sum(w1 - w0 for w0, w1, _ in win), float(b), win))
+    out, taken = [], []
+    for score, b, win in sorted(cands):  # most rungs first; the bearings next to a ladder see it too
+        if any(abs((b - q + 180) % 360 - 180) < 40 for q in taken): continue
+        b0 = b
+        w0, w1 = min(w[0] for w in win), max(w[1] for w in win)
+        if w1 - w0 < LADDER_MIN_M + LADDER_WIN_M / 4: continue  # one window could be chance
+        for _ in range(3):  # centred between the rails: the fuller rows (rungs) span rail to rail
+            u, t = frame(b); xx, yy = A @ t, A @ u; m = slab(yy, xx) & (Z >= w0) & (Z <= w1)
+            row = ((Z[m] - w0) / CELL_M).astype(int); cnt = np.bincount(row, minlength=int((w1 - w0) / CELL_M) + 1)
+            rung = np.isin(row, np.flatnonzero(cnt > np.percentile(cnt, 75)))
+            lo, hi = np.percentile(xx[m][rung], [3, 97]); dist = float(np.median(yy[m][rung]))
+            b = (b + np.degrees(np.arctan2((lo + hi) / 2, dist))) % 360
+        u, t = frame(b); xx, yy = A @ t, A @ u; width = float(hi - lo) - .03
+        if not LADDER_W_M[0] <= width <= LADDER_W_M[1] or any(abs((b - q + 180) % 360 - 180) < 40 for q in taken): continue
+        # rails in most rows and rungs filling the width: scan-line stripes and clamps on a cable are sparse between their rows
+        m = (np.abs(xx) < width / 2 + .03) & (yy - R > LADDER_OFF_M[0]) & (yy - R < LADDER_OFF_M[1]) & (Z >= w0) & (Z <= w1)
+        rows, cols = int((w1 - w0) / CELL_M) + 1, int((width + .06) / .02) + 1; occ = np.zeros((rows, cols), bool)
+        occ[((Z[m] - w0) / CELL_M).astype(int).clip(0, rows - 1), ((xx[m] + width / 2 + .03) / .02).astype(int).clip(0, cols - 1)] = True
+        fill = occ.mean(1); pitches = [p for *_, p in win]
+        if np.percentile(fill, 25) < LADDER_FILL[0] or np.percentile(fill, 90) < LADDER_FILL[1] or np.ptp(pitches) > LADDER_PITCH_SPREAD_M: continue
+        full = np.flatnonzero(fill >= LADDER_FILL[1]); z0, z1 = w0 + full[0] * CELL_M, w0 + (full[-1] + 1) * CELL_M  # first and last rung
+        rail = (np.minimum(np.abs(xx + width / 2), np.abs(xx - width / 2)) < .04) & (np.abs(yy - dist) < .08)
+        zr = np.sort(Z[rail])  # rails followed down and up while never LADDER_RAIL_GAP_M without points
+        for zv in zr[zr < z0][::-1]:
+            if z0 - zv > LADDER_RAIL_GAP_M: break
+            z0 = float(zv)
+        for zv in zr[zr > z1]:
+            if zv - z1 > LADDER_RAIL_GAP_M: break
+            z1 = float(zv)
+        rails_at = lambda: (np.minimum(np.abs(a @ t + width / 2), np.abs(a @ t - width / 2)) < .04) & (np.abs(a @ u - dist) < .08)
+        up = rails_at() & (z > z1) & (z < head_top)
+        if z1 >= shaft_top - .3 and up.sum() >= 20:  # on up through an open head, while never 0.5 m without points
+            zu = np.sort(z[up]); gaps = np.flatnonzero(np.diff(np.r_[z1, zu]) > .5); stop = gaps[0] if len(gaps) else len(zu)
+            if stop: z1 = float(zu[stop - 1])
+        m = (np.abs(a @ t) < width / 2 + .05) & (np.abs(a @ u - dist) < .12) & (z >= z0) & (z <= z1) & (off > OFF_MIN_M)
+        mask |= m; taken += [b0, b]
+        out.append({'bearing': round(float(b), 1), 'z0': round(float(z0), 3), 'z1': round(float(z1), 3), 'width': round(width, 3),
+                    'offset': round(dist - float(np.median(r_s[m])), 3), 'rung_pitch': round(float(np.median(pitches)), 3)})
+    return sorted(out, key=lambda x: x['bearing']), mask
+
+
+def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):
     """What sticks out of the shaft, read from the unrolled surface (bearing x height cells, foliage already removed):
     vertical runs (climbing pegs: regular gaps; cables: continuous), collars (all the way round) and the rest as boxes
-    that touch the surface (a blob floating away from it is a branch, not equipment)."""
+    that touch the surface (a blob floating away from it is a branch, not equipment). exclude: points already explained
+    (a ladder's)."""
     from scipy import ndimage
     a = Q[:, :2] - (c0 + np.outer(z, slope)); off = np.linalg.norm(a, axis=1) - np.polyval(taper, z)
     brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360
     on = (z > .3) & (z < shaft_top - .05) & (off > OFF_MIN_M) & (off < OFF_MAX_M)
+    if exclude is not None: on &= ~exclude
     NA, NZ = int(360 / CELL_DEG), int(shaft_top / CELL_M) + 1
     ia = (brg / CELL_DEG).astype(int) % NA; iz = np.clip((z / CELL_M).astype(int), 0, NZ - 1)
     def cells(mask):
