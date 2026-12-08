@@ -69,7 +69,11 @@ export type StructureMember={ref:string}&({type:'frustum';p0:number[];p1:number[
 export type StructureParams={height:number;shaft?:{z0:number;z1:number;d_base:number;d_top:number;rms_mm:number;slices:number};lean?:{mm_per_m:number;direction_deg:number;uncertain:boolean};
  shroud?:{z0:number;z1:number|null;d:number}|null;head?:{kind:'antennas'|'shroud';z0:number;z1:number|null;rails?:number[];mast_d?:number|null}|null;
  antennas?:{bearing:number;distance:number;z0:number;z1:number;width:number;depth:number;facing:'assumed_radial'|'measured';azimuth?:number}[];collars?:{z0:number;z1:number;projection:number}[];attachments?:{kind:string;z0:number;z1:number;bearing0:number;bearing1:number;depth:number}[];
- runs?:{kind:string;bearing:number;z0:number;z1:number;offset:number;spacing?:number}[];coverage?:{usable_slices_pct:number;seen_around_pct:number}};
+ runs?:{kind:string;bearing:number;z0:number;z1:number;offset:number;spacing?:number}[];coverage?:{usable_slices_pct:number;seen_around_pct:number};
+ ladders?:{bearing:number;z0:number;z1:number;width:number;offset:number;rung_pitch:number;type?:PhotoType}[];rrus?:{bearing:number;distance:number;z0:number;z1:number;width:number;depth:number;type?:PhotoType}[];
+ cabinets?:{center:number[];size:number[];yaw:number;type?:PhotoType}[]};
+/** Whether the inspection's photo detections, placed in 3D on this model, confirm a fitted item (worked out by the API on reading). */
+export type PhotoType={source:'photos'|'shape';detections:number};
 export type Structure={id:number;site_id:number;label:string;kind:string;easting:number;northing:number;crs:string|null;ground_z:number|null;created_at:string;retired_at:string|null};
 export type StructureChange={item:string;kind:'changed'|'added'|'removed'|'not_comparable';ref:string|null;previous_ref?:string;previous:unknown;current:unknown;delta:number|null;unit:string|null;threshold:number|null};
 export type StructureView={structure:Structure;fit:{id:number;model_id:number;inspection_id:number;fitter_version:string;status:'ok'|'partial'|'failed';note:string|null;params:StructureParams;geometry:StructureMember[]};

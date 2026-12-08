@@ -6,7 +6,7 @@ import type {StructureMember,StructureView} from './api';
 // CAD view of the fitted structures (backend app/structure_fit.py): members are in the LiDAR model's local metres (z up),
 // placed in the viewer by the model's transform, like its points. In compare mode the previous survey is a translucent
 // orange ghost, changed members are amber, added ones green, and parts the previous survey had but this one lacks are red.
-export const CAD_COLOURS={member:'#d7dde5',edge:'#1d2433',selected:'#5fa8e6',changed:'#f59e0b',added:'#22c55e',removed:'#ef4444',ghost:'#fb923c'};
+export const CAD_COLOURS={member:'#d7dde5',rru:'#9aa5b4',edge:'#1d2433',selected:'#5fa8e6',changed:'#f59e0b',added:'#22c55e',removed:'#ef4444',ghost:'#fb923c'};
 const UP=new THREE.Vector3(0,1,0);
 
 /** One member as geometry in the model's local frame; null for a degenerate one. */
@@ -46,7 +46,8 @@ export default function StructureLayer({transform,structures,compare,selected,on
    const removed=new Set(v.changes.filter(c=>c.kind==='removed'&&c.previous_ref).map(c=>c.previous_ref!));
    const pick=onPick&&((e:ThreeEvent<MouseEvent>)=>{e.stopPropagation();onPick(v.structure.id)});
    const edge=v.structure.id===selected?CAD_COLOURS.selected:CAD_COLOURS.edge;
-   const fill=(ref:string)=>!compare?CAD_COLOURS.member:kindOf.get(ref)==='changed'?CAD_COLOURS.changed:kindOf.get(ref)==='added'?CAD_COLOURS.added:CAD_COLOURS.member;
+   const plain=(ref:string)=>ref.startsWith('rrus[')?CAD_COLOURS.rru:CAD_COLOURS.member;  // radios darker than the steel they hang on
+   const fill=(ref:string)=>!compare?plain(ref):kindOf.get(ref)==='changed'?CAD_COLOURS.changed:kindOf.get(ref)==='added'?CAD_COLOURS.added:plain(ref);
    return <group key={v.structure.id}>
     {v.fit.geometry.map((m,i)=><Member key={'c'+i} member={m} look={{fill:fill(m.ref),edge:m.type==='polyline'&&compare&&kindOf.has(m.ref)?fill(m.ref):edge,opacity:1}} onPick={pick}/>)}
     {compare&&v.previous?.geometry?.map((m,i)=>removed.has(m.ref)

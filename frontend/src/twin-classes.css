@@ -20,3 +20,4 @@
 table.structure-changes{font-size:10.5px;margin-top:6px}table.structure-changes th{padding:7px 5px}table.structure-changes td{padding:7px 5px;vertical-align:top}
 table.structure-changes td:first-child i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}table.structure-changes td small{font-size:9px;margin-top:2px}
 .structure-facing-note{font-size:10px;margin:6px 0 2px;line-height:1.45}
+.structure-seen{margin-left:6px;font-size:10px;padding:1px 6px;vertical-align:middle;white-space:nowrap}

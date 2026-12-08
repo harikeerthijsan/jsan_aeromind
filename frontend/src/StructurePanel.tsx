@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {AlertTriangle,ChevronDown,Download,RadioTower,RotateCw,X} from 'lucide-react';
-import {downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures} from './api';
+import {downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures,PhotoType} from './api';
 import type {Model3D} from './Reconstruction';
 import {CAD_COLOURS} from './StructureLayer';
 
@@ -28,14 +28,19 @@ const statusBadge=(s:string)=>s==='ok'?'good':s==='partial'?'fair':'poor';
 const statusLabel=(s:string)=>s==='ok'?'Measured':s==='partial'?'Partly seen':'Not fitted';
 const ITEM:Record<string,string>={height:'Height','shaft.d_base':'Shaft Ø at base','shaft.d_top':'Shaft Ø at top','lean':'Lean','lean.mm_per_m':'Lean','lean.direction_deg':'Lean direction',
  shroud:'Shroud','shroud.z0':'Shroud bottom','shroud.z1':'Shroud top','shroud.d':'Shroud Ø',collar:'Collar',attachment:'Equipment / bracket',run:'Pegs or cable',structure:'Structure',
- antenna:'Antenna','antenna.bearing':'Antenna position','antenna.z0':'Antenna bottom','antenna.z1':'Antenna top'};
+ antenna:'Antenna','antenna.bearing':'Antenna position','antenna.z0':'Antenna bottom','antenna.z1':'Antenna top',
+ ladder:'Ladder','ladder.z0':'Ladder bottom','ladder.z1':'Ladder top',rru:'RRU','rru.bearing':'RRU position','rru.z0':'RRU bottom','rru.z1':'RRU top',
+ cabinet:'Cabinet','cabinet.center':'Cabinet position','cabinet.width':'Cabinet width','cabinet.length':'Cabinet length','cabinet.height':'Cabinet height'};
 export const changeCount=(v:StructureView)=>v.changes.filter(c=>c.kind!=='not_comparable').length;
 
 function part(c:StructureChange,v:unknown){  // an added or removed part, described by where it is
- const p=v as {z0?:number;z1?:number;bearing?:number;kind?:string;projection?:number;d?:number}|null;if(!p)return '—';
+ if(Array.isArray(v))return `${v[0].toFixed(1)} m E, ${v[1].toFixed(1)} m N of the pole`;  // a cabinet's position
+ const p=v as {z0?:number;z1?:number;bearing?:number;kind?:string;projection?:number;d?:number;size?:number[];center?:number[]}|null;if(!p)return '—';
+ if(c.item==='cabinet'&&p.size&&p.center)return `${p.size[0].toFixed(1)} × ${p.size[1].toFixed(1)} × ${p.size[2].toFixed(1)} m, ${p.center[0].toFixed(1)} E ${p.center[1].toFixed(1)} N`;
  if(c.item==='collar')return `at ${p.z0!.toFixed(2)} m, +${Math.round((p.projection||0)*100)} cm`;
  if(c.item==='run')return `${p.kind} at ${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${p.z1!.toFixed(1)} m`;
  if(c.item==='shroud')return `${p.z0!.toFixed(2)}–${(p.z1??0).toFixed(2)} m, Ø${(p.d||0).toFixed(2)} m`;
+ if(c.item==='ladder'||c.item==='rru')return `${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${(p.z1??0).toFixed(1)} m`;
  if(c.item==='antenna')return `${Math.round(p.bearing||0)}° ${compass(p.bearing||0)}, ${p.z0!.toFixed(1)}–${(p.z1??0).toFixed(1)} m`;
  return p.z0!=null?`${p.z0.toFixed(1)}–${(p.z1??p.z0).toFixed(1)} m`:'—';
 }
@@ -50,6 +55,9 @@ function delta(c:StructureChange){
 function threshold(c:StructureChange){
  if(c.threshold==null)return '';return c.unit==='deg'?`> ${c.threshold}°`:c.unit==='mm/m'?`> ${c.threshold} mm/m`:c.item.startsWith('shaft.d')?`> ${Math.round(c.threshold*1000)} mm`:`> ${Math.round(c.threshold*100)} cm`;
 }
+/** Confirmed by the photos (their detections placed in 3D on this model), or known only from the shape in the scan. */
+const Seen=({t}:{t?:PhotoType})=>!t?null:t.source==='photos'?<span className="badge good structure-seen" title="The inspection's photo detections of this class sit on it">✓ photos ({t.detections})</span>
+ :<span className="badge structure-seen" title="Recognised from its shape in the scan; no photo detection confirms it yet">shape only</span>;
 const kindColour=(k:string)=>k==='changed'?CAD_COLOURS.changed:k==='added'?CAD_COLOURS.added:k==='removed'?CAD_COLOURS.removed:'#7b8d9b';
 
 export function StructureList({st,site,selected,onSelect,readOnly}:{st:StructuresState;site:Site|null;selected:number|null;onSelect:(id:number)=>void;readOnly:boolean}){
@@ -98,6 +106,12 @@ export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:Struc
    {p.antennas?.map((a,i)=><div key={i} className="info"><small>Antenna {i+1}</small><b>at {Math.round(a.bearing)}° {compass(a.bearing)} · {a.z0.toFixed(2)}–{a.z1.toFixed(2)} m · {a.distance.toFixed(2)} m out</b></div>)}
    {p.antennas?.some(a=>a.facing==='assumed_radial')&&<p className="muted structure-facing-note">Antennas are placed where they sit round the pole; which way each one faces is not measured yet, so they are drawn facing straight out at a standard 0.45 × 0.20 m.</p>}
    {p.shroud&&<div className="info"><small>Shroud</small><b>{p.shroud.z0.toFixed(2)}–{(p.shroud.z1??0).toFixed(2)} m, Ø{p.shroud.d.toFixed(2)} m</b></div>}
+   <div className="info"><small>Ladders</small><b>{p.ladders?.length?'':'none'}</b></div>
+   {p.ladders?.map((x,i)=><div key={i} className="info"><small>Ladder {i+1}</small><b>at {Math.round(x.bearing)}° {compass(x.bearing)} · {x.z0.toFixed(1)}–{x.z1.toFixed(1)} m · {Math.round(x.width*100)} cm wide, rungs every {Math.round(x.rung_pitch*100)} cm <Seen t={x.type}/></b></div>)}
+   <div className="info"><small>RRUs</small><b>{p.rrus?.length?`${p.rrus.length}`:'none'}</b></div>
+   {p.rrus?.map((x,i)=><div key={i} className="info"><small>RRU {i+1}</small><b>at {Math.round(x.bearing)}° {compass(x.bearing)} · {x.z0.toFixed(2)}–{x.z1.toFixed(2)} m · {Math.round(x.width*100)} × {Math.round(x.depth*100)} cm <Seen t={x.type}/></b></div>)}
+   <div className="info"><small>Cabinets</small><b>{p.cabinets?.length?`${p.cabinets.length}`:'none'}</b></div>
+   {p.cabinets?.map((x,i)=><div key={i} className="info"><small>Cabinet {i+1}</small><b>{x.size[0].toFixed(1)} × {x.size[1].toFixed(1)} m, {x.size[2].toFixed(1)} m tall · {Math.hypot(x.center[0],x.center[1]).toFixed(1)} m {compass(Math.atan2(x.center[0],x.center[1])*180/Math.PI)} of the pole <Seen t={x.type}/></b></div>)}
    <div className="info"><small>Collars</small><b>{p.collars?.length?p.collars.map(c=>`${c.z0.toFixed(2)} m`).join(', '):'none'}</b></div>
    <div className="info"><small>Equipment / brackets</small><b>{p.attachments?.length?p.attachments.map(a=>`${a.z0.toFixed(1)}–${a.z1.toFixed(1)} m`).join(', '):'none'}</b></div>
    <div className="info"><small>Pegs / cables</small><b>{p.runs?.length?p.runs.map(r=>`${compass(r.bearing)} ${r.z0.toFixed(1)}–${r.z1.toFixed(1)} m`).join(', '):'none'}</b></div>
