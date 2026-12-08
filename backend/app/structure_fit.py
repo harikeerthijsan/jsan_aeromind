@@ -59,6 +59,13 @@ RRU_SIDES_M, RRU_H_M = (0.07, 0.55), (0.3, 0.9)   # footprint sides and height o
                                 # face out or edge on (TWR-001's poles A and B: 0.1-0.17 m across, 0.3-0.45 m out)
 RRU_MIN_POINTS = 150
 RRU_VOX_M = 0.05                # inside a head: clusters of points this close together
+CAB_R_M, CAB_Z_M = 10.0, (0.3, 3.5)   # cabinets: within this of a pole, its points between these heights above the pole's ground
+CAB_CELL_M = 0.10
+CAB_FLAT_M = 0.08               # a cabinet's roof: neighbouring cells' tops within this of each other
+CAB_SIDES_M, CAB_H_M = (0.4, 3.2), (0.6, 3.3)   # footprint sides and height (a tree's crown cut at CAB_Z_M is not one)
+CAB_FILL = 0.45                 # share of its footprint the flat roof cells cover (they stop short of the edges)
+CAB_FREE = 0.35                 # free standing: share of a band 15-45 cm round it that is empty or 0.4 m lower (a trimmed hedge's
+                                # flat top carries on at its height; TWR-001: cabinets 0.41-0.61, hedges and shrubs under 0.26)
 
 
 def _foliage(colors):
@@ -118,7 +125,13 @@ def fit(points, colors, seeds=None):
     for xy in (_find(P) if found else seeds):
         r = fit_one(points, P, np.asarray(xy, float))
         if r and not (found and r['status'] == 'failed'): out.append(r)
-    return _dedupe(out) if found else out
+    out = _dedupe(out) if found else out
+    bases = [np.asarray(r['xy']) for r in out]
+    for i, r in enumerate(out):  # cabinets on the ground round it (one near two poles is the nearer one's)
+        if r['status'] == 'failed': continue
+        cabs = _cabinets(points, bases[i], r['ground_z'], bases)
+        r['params']['cabinets'] = [c for c in cabs if min(range(len(bases)), key=lambda j: np.linalg.norm(bases[i] + c['center'] - bases[j])) == i]
+    return out
 
 
 def _dedupe(results):
@@ -424,6 +437,53 @@ def _rrus(Q, z, c0, slope, taper, shaft_top, head, antennas, exclude):
                 mask |= m; out.append({'bearing': round(b, 1), 'distance': round(s['distance'], 3), 'z0': round(float(np.percentile(z[m], 1)), 3),
                                        'z1': round(float(np.percentile(z[m], 99)), 3), 'width': round(s['width'], 3), 'depth': round(s['depth'], 3)})
     return sorted(out, key=lambda x: (x['z0'] > shaft_top, x['bearing'])), mask
+
+
+def _min_rect(xy):
+    """Smallest rectangle round 2D points (rotating calipers on the convex hull): centre, (short, long) sides, bearing of
+    the long side (0-180, compass)."""
+    from scipy.spatial import ConvexHull
+    h = xy[ConvexHull(xy).vertices] if len(xy) >= 3 else xy; best = None
+    for i in range(len(h)):
+        e = h[(i + 1) % len(h)] - h[i]
+        if not e.any(): continue
+        u = e / np.linalg.norm(e); v = np.array([-u[1], u[0]]); a, b = xy @ u, xy @ v
+        area = np.ptp(a) * np.ptp(b)
+        if best is None or area < best[0]: best = (area, u, v, (a.min() + a.max()) / 2, (b.min() + b.max()) / 2, np.ptp(a), np.ptp(b))
+    _, u, v, ca, cb, la, lb = best; long_ = u if la >= lb else v
+    return ca * u + cb * v, (float(min(la, lb)), float(max(la, lb))), float(np.degrees(np.arctan2(long_[0], long_[1])) % 180)
+
+
+def _cabinets(points, base, ground, poles):
+    """Equipment cabinets standing on the ground near a pole: flat roofs (10 cm cells whose highest points agree within
+    CAB_FLAT_M with their neighbours), cabinet sized (CAB_SIDES_M, CAB_H_M), covering most of their footprint (CAB_FILL) and
+    free standing (CAB_FREE). Colour is not used: TWR-001's pole C cabinet is green. Positions in metres east / north of the
+    base; yaw = compass bearing of the long side (0-180)."""
+    from scipy import ndimage
+    d = points[:, :2] - base; h = points[:, 2] - ground
+    sel = (np.abs(d).max(1) < CAB_R_M) & (h > CAB_Z_M[0]) & (h < CAB_Z_M[1])
+    for q in poles: sel &= np.linalg.norm(points[:, :2] - q, axis=1) > 1.0
+    if sel.sum() < 100: return []
+    N = int(2 * CAB_R_M / CAB_CELL_M); px = ((d[sel] + CAB_R_M) / CAB_CELL_M).astype(int).clip(0, N - 1)
+    top = np.full((N, N), -1.0); np.maximum.at(top, (px[:, 0], px[:, 1]), h[sel]); occ = top > 0
+    rough = ndimage.maximum_filter(np.where(occ, top, -9), 3) - ndimage.minimum_filter(np.where(occ, top, 9), 3)
+    lab, n = ndimage.label(occ & (rough < CAB_FLAT_M) & (top > CAB_H_M[0]))
+    centres = (np.indices((N, N)).reshape(2, -1).T + .5) * CAB_CELL_M - CAB_R_M; tops = top.reshape(-1); out = []
+    for k in range(1, n + 1):
+        cells = np.argwhere(lab == k)
+        if len(cells) < 12: continue
+        xy = (cells + .5) * CAB_CELL_M - CAB_R_M; c, (w, l), yaw = _min_rect(xy); z = float(np.percentile(top[lab == k], 95))
+        fill = len(cells) * CAB_CELL_M ** 2 / max(w * l, 1e-6)
+        L = np.array([np.sin(np.radians(yaw)), np.cos(np.radians(yaw))]); W = np.array([L[1], -L[0]]); r = d[sel] - c
+        body = (np.abs(r @ W) <= w / 2 + .25) & (np.abs(r @ L) <= l / 2 + .25) & (h[sel] > z / 2) & (h[sel] < z + .1)
+        if body.sum() >= 20: c, (w, l), yaw = _min_rect(d[sel][body])  # its walls give the footprint (the flat cells stop short of the edges)
+        if not (CAB_SIDES_M[0] <= w and l <= CAB_SIDES_M[1] and CAB_H_M[0] < z < CAB_H_M[1] and fill >= CAB_FILL): continue
+        L = np.array([np.sin(np.radians(yaw)), np.cos(np.radians(yaw))]); W = np.array([L[1], -L[0]]); r = centres - c
+        a, b = np.abs(r @ W), np.abs(r @ L)  # the band round it
+        ring = (a <= w / 2 + .45) & (b <= l / 2 + .45) & ~((a <= w / 2 + .15) & (b <= l / 2 + .15))
+        if not ring.any() or (tops[ring] < z - .4).mean() < CAB_FREE: continue
+        out.append({'center': [round(float(c[0]), 3), round(float(c[1]), 3)], 'size': [round(w, 3), round(l, 3), round(z, 3)], 'yaw': round(yaw, 1)})
+    return sorted(out, key=lambda x: np.hypot(*x['center']))
 
 
 def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):

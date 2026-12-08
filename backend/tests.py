@@ -2228,3 +2228,29 @@ def test_structure_fit_rrus_behind_antennas():
     assert len(p['antennas']) == 3 and len(p['rrus']) == 3
     for r in sorted(p['rrus'], key=lambda r: r['bearing']):
         assert min(_brg_diff(r['bearing'], b) for b in (30, 150, 270)) < 6 and abs(r['distance'] - .33) < .06 and abs(r['z0'] - 13.7) < .1 and abs(r['z1'] - 14.2) < .1
+
+def test_structure_fit_cabinet():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(30), cabinets=[(-3, 2, 1.5, 2.0, 2.5, 33)], ground_r=10), seeds=[(0, 0)])[0]['params']
+    assert len(p['cabinets']) == 1; c = p['cabinets'][0]
+    assert np.hypot(c['center'][0] + 3, c['center'][1] - 2) < .1 and abs(c['size'][0] - 1.5) < .12 and abs(c['size'][1] - 2.0) < .12 and abs(c['size'][2] - 2.5) < .1
+    assert _brg_diff(c['yaw'] % 180, 33) < 5 or _brg_diff(c['yaw'] % 180 + 180, 33) < 5
+
+def test_structure_fit_bush_is_not_a_cabinet():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P, C = _pole_cloud(np.random.default_rng(31), ground_r=10)
+    g = np.random.default_rng(32); n = 30000; xy = g.normal(0, .5, (n, 2)); top = 2.2 * (1 - (np.hypot(*xy.T) / 1.4) ** 2)  # a dome-shaped bush, brown in shadow
+    keep = top > .4; B = np.c_[[4, -3] + xy[keep], g.uniform(.3, 1, keep.sum()) * top[keep]]; n = keep.sum()
+    p = sf.fit(np.vstack([P, B]), np.vstack([C, np.tile(np.array([90, 80, 70], np.uint8), (n, 1))]), seeds=[(0, 0)])[0]['params']
+    assert p['cabinets'] == []
+
+def test_structure_fit_cabinet_goes_to_the_nearer_pole():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    P1, C1 = _pole_cloud(np.random.default_rng(34), ground_r=8)
+    P2, C2 = _pole_cloud(np.random.default_rng(35), ground_r=8, centre=(12., 0.), cabinets=[(-3, 1, 0.8, 1.2, 1.6, 0)])
+    out = sf.fit(np.vstack([P1, P2]), np.vstack([C1, C2]), seeds=[(0, 0), (12, 0)])
+    assert out[0]['params']['cabinets'] == [] and len(out[1]['params']['cabinets']) == 1
+    assert np.hypot(out[1]['params']['cabinets'][0]['center'][0] + 3, out[1]['params']['cabinets'][0]['center'][1] - 1) < .1
