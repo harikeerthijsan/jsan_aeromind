@@ -1362,13 +1362,43 @@ def _not_found(db,site_id,inspection_id,present):
         fits=[f for f in db.scalars(select(StructureFit).where(StructureFit.structure_id==s.id)).all() if _survey_key(db,f)[:2]<(ins.created_at,ins.id)]
         if fits:out.append((s,max(fits,key=lambda f:_survey_key(db,f))))
     return out
+PHOTO_CONFIRMS={'rrus':('rru',.5),'cabinets':('cabinets',1.0),'ladders':('ladder',.5)}  # fitted item -> detection class, within metres
+def _member_dist(g,p):
+    """Distance (m) from point p to a CAD member: a box's centre, a polyline's nearest segment."""
+    import numpy as np
+    if g['type']=='box':return float(np.linalg.norm(np.subtract(g['center'],p)))
+    pts=np.asarray(g.get('points') or [],float);best=math.inf
+    for a,b in zip(pts[:-1],pts[1:]):
+        ab=b-a;t=float(np.clip((p-a)@ab/max(ab@ab,1e-12),0,1));best=min(best,float(np.linalg.norm(a+t*ab-p)))
+    return best
+def _confirm_by_photos(db,m,views):
+    """Each ladder, RRU and cabinet the fitter found gets type = {source: photos | shape, detections}: photos when this
+    model's 3D-placed photo detections of that class (not rejected) sit on it. Computed on reading, never stored, so items
+    are confirmed as soon as the 3D box placement finishes. Candidates are in viewer space ([x, z, y] in the viewer);
+    the model's transform maps its metres there."""
+    import numpy as np
+    M=(m.quality or {}).get('transform');near={c:[] for c,_ in PHOTO_CONFIRMS.values()}
+    if M:
+        inv=np.linalg.inv(np.asarray(M,float))
+        for r in db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==m.id,RegistrationCandidate.status!='rejected',
+                                                                RegistrationCandidate.class_name.in_(list(near)))):
+            near[r.class_name].append(((inv@[r.x,r.z,r.y,1.0])[:3],r.evidence_count or 0))
+    for v in views:
+        params=json.loads(json.dumps(v['fit']['params'] or {}))
+        for key,(cls,tol) in PHOTO_CONFIRMS.items():
+            for i,item in enumerate(params.get(key) or []):
+                members=[g for g in v['fit']['geometry'] or [] if g.get('ref')==f'{key}[{i}]']
+                n=sum(k for p,k in near[cls] if any(_member_dist(g,p)<=tol for g in members))
+                item['type']={'source':'photos' if n else 'shape','detections':n}
+        v['fit']['params']=params
+    return views
 @app.get('/api/v1/models/{model_id}/structures')
 def model_structures(model_id:int,db:Session=Depends(get_db)):
     """The structures fitted in this model (CAD members, measured values), each with the previous survey and what changed."""
     m=db.get(Model3D,model_id)
     if not m:raise HTTPException(404,'3D model not found')
     ins=db.get(Inspection,m.inspection_id);fits=db.scalars(select(StructureFit).where(StructureFit.model_id==model_id).order_by(StructureFit.structure_id)).all()
-    views=sorted((_fit_view(db,f) for f in fits),key=lambda v:v['structure']['label'])
+    views=_confirm_by_photos(db,m,sorted((_fit_view(db,f) for f in fits),key=lambda v:v['structure']['label']))
     missing=[{'structure':to_dict(s),'previous':{'inspection_id':f.inspection_id,'model_id':f.model_id,'params':f.params}} for s,f in _not_found(db,ins.site_id,ins.id,[f.structure_id for f in fits])]
     return {'model_id':model_id,'state':(m.quality or {}).get('structures_fit'),'structures':views,'not_found':missing}
 def _latest_fit(db,structure_id):

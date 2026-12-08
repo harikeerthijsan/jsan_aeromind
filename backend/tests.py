@@ -2300,3 +2300,34 @@ def test_structure_compare_ladders_rrus_cabinets():
     assert _kinds(compare(base, p(('cabinets', 0, 'size', [1.0, 1.5, 1.96])))) == {('cabinet.height', 'changed')}
     c = compare(base, p(('cabinets', 0, 'center', [-1.0, 2.0]))); assert _kinds(c) == {('cabinet', 'added'), ('cabinet', 'removed')}  # 2 m away: another cabinet
     assert compare(_params(), base) and all(x['kind'] == 'added' for x in compare(_params(), base))  # a monopole-2 fit had none of these lists
+
+def test_model_structures_photo_confirmation():
+    """Photo detections placed in 3D on the same model confirm what the fitter found (rejected ones do not)."""
+    import numpy as np
+    from app.database import SessionLocal
+    from app.models import Model3D, RegistrationCandidate, Structure, StructureFit
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, _) = _structures_site(db, 'PHOTO'); mid = _lidar_model(db, i1)
+        M = np.eye(4); M[:3, :3] = .5 * np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]]); M[:3, 3] = [1.0, -5.0, 2.0]  # metres, Z up -> viewer, Y up
+        m = db.get(Model3D, mid); m.quality = {**m.quality, 'transform': M.tolist()}
+        S = Structure(site_id=site_id, label='Pole A', easting=381253.17, northing=391329.388, crs=CRS_BNG); db.add(S); db.flush()
+        params = _params(rrus=[{'bearing': 40.0, 'distance': .35, 'z0': 12.5, 'z1': 13.0, 'width': .15, 'depth': .35}],
+                         cabinets=[{'center': [-3.0, 2.0], 'size': [1.0, 1.5, 1.8], 'yaw': 20.0}],
+                         ladders=[{'bearing': 190.0, 'z0': .3, 'z1': 11.5, 'width': .42, 'offset': .17, 'rung_pitch': .3}])
+        geo = [{'type': 'box', 'ref': 'rrus[0]', 'center': [.22, .27, 11.35], 'bearing': 40.0, 'size': [.15, .35, .5]},
+               {'type': 'box', 'ref': 'cabinets[0]', 'center': [-3.0, 2.0, -.5], 'bearing': 20.0, 'size': [1.0, 1.5, 1.8]},
+               {'type': 'polyline', 'ref': 'ladders[0]', 'points': [[-.05, -.5, -1.1], [-.05, -.5, 10.1]]}]
+        db.add(StructureFit(structure_id=S.id, model_id=mid, inspection_id=i1, fitter_version='monopole-3', status='ok', params=params, geometry=geo))
+        def at(p, cls, status='needs_review', n=7):  # a candidate at local metres p, stored as the viewer stores it
+            v = M @ [*p, 1.0]; db.add(RegistrationCandidate(model_id=mid, inspection_id=i1, site_id=site_id, class_name=cls, x=v[0], y=v[2], z=v[1], confidence=.8,
+                                                             status=status, evidence_count=n, media_count=3, point_count=50, spread=.1))
+        at([.3, .2, 11.5], 'rru'); at([-3.2, 2.3, -.3], 'cabinets', status='rejected'); at([0.0, -.45, 5.0], 'ladder', n=4); at([5.0, 5.0, 3.0], 'rru', n=2)
+        db.commit()
+        p = client.get(f'/api/v1/models/{mid}/structures').json()['structures'][0]['fit']['params']
+        assert p['rrus'][0]['type'] == {'source': 'photos', 'detections': 7}
+        assert p['cabinets'][0]['type'] == {'source': 'shape', 'detections': 0}  # only a rejected detection there
+        assert p['ladders'][0]['type'] == {'source': 'photos', 'detections': 4}
+        assert 'type' not in db.get(StructureFit, db.query(StructureFit).filter_by(model_id=mid).one().id).params['rrus'][0]  # not stored
+        m = db.get(Model3D, mid); m.quality = {k: v for k, v in m.quality.items() if k != 'transform'}; db.commit()
+        p = client.get(f'/api/v1/models/{mid}/structures').json()['structures'][0]['fit']['params']
+        assert p['rrus'][0]['type']['source'] == 'shape'
