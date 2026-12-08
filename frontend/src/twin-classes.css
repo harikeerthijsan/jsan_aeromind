@@ -21,3 +21,7 @@ table.structure-changes{font-size:10.5px;margin-top:6px}table.structure-changes 
 table.structure-changes td:first-child i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px}table.structure-changes td small{font-size:9px;margin-top:2px}
 .structure-facing-note{font-size:10px;margin:6px 0 2px;line-height:1.45}
 .structure-seen{margin-left:6px;font-size:10px;padding:1px 6px;vertical-align:middle;white-space:nowrap}
+
+.cad-sources{display:flex;flex-direction:column;gap:6px;margin:10px 0 2px;padding:9px 10px;border-radius:8px;background:#eef5fb;font-size:10.5px;color:#1e5f91}
+.cad-source{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:7px 9px;border:1px solid #b9d3e8;border-radius:7px;background:#fff;color:#16324a;font-size:11px;font-weight:700;text-align:left;cursor:pointer}
+.cad-source:hover{border-color:#5fa8e6}.cad-source small{color:#6e8394;font-weight:500}.cad-sources .btn{align-self:flex-start;padding:5px 9px;font-size:10px}

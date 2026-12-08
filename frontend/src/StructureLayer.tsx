@@ -38,9 +38,12 @@ function Member({member,look,onPick}:{member:StructureMember;look:Look;onPick?:(
  </group>;
 }
 
+const toMatrix=(m:number[][])=>new THREE.Matrix4().set(...(m.flat() as Parameters<THREE.Matrix4['set']>));
+/** A fit's metres -> viewer: its own frame (photo-built models), else the LiDAR model's transform. */
+export const fitMatrix=(v:StructureView,transform:number[][])=>toMatrix(v.fit.frame?.to_viewer||transform);
+
 export default function StructureLayer({transform,structures,compare,selected,onPick}:{transform:number[][];structures:StructureView[];compare:boolean;selected:number|null;onPick?:(id:number)=>void}){
- const matrix=useMemo(()=>new THREE.Matrix4().set(...(transform.flat() as Parameters<THREE.Matrix4['set']>)),[transform]);
- return <group matrixAutoUpdate={false} matrix={matrix}>
+ return <group>
   {structures.map(v=>{
    const kindOf=new Map(v.changes.filter(c=>c.ref&&(c.kind==='changed'||c.kind==='added')).map(c=>[c.ref!,c.kind]));
    const removed=new Set(v.changes.filter(c=>c.kind==='removed'&&c.previous_ref).map(c=>c.previous_ref!));
@@ -48,7 +51,7 @@ export default function StructureLayer({transform,structures,compare,selected,on
    const edge=v.structure.id===selected?CAD_COLOURS.selected:CAD_COLOURS.edge;
    const plain=(ref:string)=>ref.startsWith('rrus[')?CAD_COLOURS.rru:CAD_COLOURS.member;  // radios darker than the steel they hang on
    const fill=(ref:string)=>!compare?plain(ref):kindOf.get(ref)==='changed'?CAD_COLOURS.changed:kindOf.get(ref)==='added'?CAD_COLOURS.added:plain(ref);
-   return <group key={v.structure.id}>
+   return <group key={v.structure.id} matrixAutoUpdate={false} matrix={fitMatrix(v,transform)}>
     {v.fit.geometry.map((m,i)=><Member key={'c'+i} member={m} look={{fill:fill(m.ref),edge:m.type==='polyline'&&compare&&kindOf.has(m.ref)?fill(m.ref):edge,opacity:1}} onPick={pick}/>)}
     {compare&&v.previous?.geometry?.map((m,i)=>removed.has(m.ref)
      ?<Member key={'r'+i} member={m} look={{fill:CAD_COLOURS.removed,edge:CAD_COLOURS.removed,opacity:.55}}/>
@@ -60,7 +63,7 @@ export default function StructureLayer({transform,structures,compare,selected,on
 /** Centre and height of a structure in viewer coordinates, for focusing the camera on it. */
 export function structureFocus(v:StructureView,transform:number[][]){
  const shaft=v.fit.geometry.find(m=>m.type==='frustum'&&m.ref==='shaft') as Extract<StructureMember,{type:'frustum'}>|undefined;if(!shaft)return null;
- const M=new THREE.Matrix4().set(...(transform.flat() as Parameters<THREE.Matrix4['set']>)),h=v.fit.params.height||0;
+ const M=fitMatrix(v,transform),h=v.fit.params.height||0;
  const base=new THREE.Vector3(...shaft.p0),mid=base.clone().add(new THREE.Vector3(0,0,h/2)).applyMatrix4(M),top=base.clone().add(new THREE.Vector3(0,0,h)).applyMatrix4(M);
  return {center:mid,size:top.distanceTo(base.applyMatrix4(M))};
 }

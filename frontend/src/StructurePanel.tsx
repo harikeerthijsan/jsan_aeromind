@@ -1,23 +1,24 @@
 import {useEffect,useState} from 'react';
-import {AlertTriangle,ChevronDown,Download,RadioTower,RotateCw,X} from 'lucide-react';
-import {downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures,PhotoType} from './api';
+import {AlertTriangle,ChevronDown,Download,RadioTower,Wand2,X} from 'lucide-react';
+import {cadSources,downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures,PhotoType,CadSource} from './api';
 import type {Model3D} from './Reconstruction';
 import {CAD_COLOURS} from './StructureLayer';
 
-// Structures fitted in a LiDAR model (backend app/structure_fit.py): the 3D Twin's list on the left, the inspector on the
-// right, and what changed since the previous survey (app/structure_compare.py).
+// Structures fitted in a point-cloud model, LiDAR or photo-built (backend app/structure_fit.py): Generate CAD and the 3D Twin's
+// list on the left, the inspector on the right, and what changed since the previous survey (app/structure_compare.py).
 
-/** The model's fitted structures, polled while a fit is queued or running; refit() starts a new fit. */
+const WORKING=['preparing','queued','running'];
+/** The model's fitted structures, polled while a fit is being prepared, queued or running; generate(source) starts one. */
 export function useStructures(model:Model3D|undefined){
- const lidar=model?.quality?.source==='pointcloud';
+ const lidar=!!model;  // any model: a photo model's CAD is generated from its dense cloud
  const [data,setData]=useState<ModelStructures|null>(null),[error,setError]=useState(''),[kick,setKick]=useState(0);
  useEffect(()=>{let live=true,timer=0;setData(null);setError('');if(!model||!lidar)return;
-  const load=()=>modelStructures(model.id).then(d=>{if(!live)return;setData(d);if(['queued','running'].includes(d.state?.state||''))timer=window.setTimeout(load,10000)})
+  const load=()=>modelStructures(model.id).then(d=>{if(!live)return;setData(d);if(WORKING.includes(d.state?.state||''))timer=window.setTimeout(load,10000)})
    .catch(e=>live&&setError(String((e as Error).message||e)));
   load();return()=>{live=false;clearTimeout(timer)}},[model?.id,kick]);
- async function refit(){if(!model)return;setError('');
-  try{await refitStructures(model.id);setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
- return {lidar,data,error,refit,reload:()=>setKick(k=>k+1)};
+ async function generate(modelId:number){setError('');
+  try{await refitStructures(modelId);if(modelId===model?.id)setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
+ return {lidar,data,error,generate,reload:()=>setKick(k=>k+1)};
 }
 export type StructuresState=ReturnType<typeof useStructures>;
 
@@ -60,15 +61,29 @@ const Seen=({t}:{t?:PhotoType})=>!t?null:t.source==='photos'?<span className="ba
  :<span className="badge structure-seen" title="Recognised from its shape in the scan; no photo detection confirms it yet">shape only</span>;
 const kindColour=(k:string)=>k==='changed'?CAD_COLOURS.changed:k==='added'?CAD_COLOURS.added:k==='removed'?CAD_COLOURS.removed:'#7b8d9b';
 
-export function StructureList({st,site,selected,onSelect,readOnly}:{st:StructuresState;site:Site|null;selected:number|null;onSelect:(id:number)=>void;readOnly:boolean}){
+export function StructureList({st,site,model,selected,onSelect,onModel,readOnly}:{st:StructuresState;site:Site|null;model:Model3D|undefined;selected:number|null;onSelect:(id:number)=>void;onModel:(id:number)=>void;readOnly:boolean}){
  const d=st.data,state=d?.state?.state,views=d?.structures||[];
+ const [choices,setChoices]=useState<CadSource[]|null>(null),[note,setNote]=useState(''),[asking,setAsking]=useState(false);
+ useEffect(()=>{setChoices(null);setNote('')},[model?.inspection_id]);
+ async function generate(){if(!model)return;setAsking(true);setNote('');setChoices(null);
+  try{const rows=await cadSources(model.inspection_id),ready=rows.filter(r=>r.ready);
+   if(!ready.length)setNote(rows[0]?.note?`The photo model is not ready: ${rows[0].note}.`:'No point cloud yet: upload a LAS file, or build the photo model with Dense.');
+   else if(ready.length===1)start(ready[0]);else setChoices(ready)}
+  catch(e){setNote(String((e as Error).message||e))}finally{setAsking(false)}}
+ function start(c:CadSource){setChoices(null);if(c.model_id!==model?.id)onModel(c.model_id);st.generate(c.model_id)}
  return <details className="twin-explorer-section twin-structures-section" open>
   <summary><span>Structures</span><b>{views.length}</b><ChevronDown size={14}/></summary>
   <div className="twin-section-body">
+   {state==='preparing'&&<div className="twin-placing"><span className="twin-spinner"/>Detecting scale and map position from the photos…<small>From the photos' GPS / RTK positions, on the GPU worker; the CAD is generated next</small></div>}
+   {state==='needs_scale'&&<div className="twin-placing idle">Set the model's scale to generate its CAD<small>{d?.state?.error} · Use Measure → calibrate with a known length (e.g. an antenna's height); the CAD is then generated in metres for this model only.</small></div>}
    {state==='queued'&&<div className="twin-placing"><span className="twin-spinner"/>Fitting queued<small>Runs on the GPU worker; it waits while the worker is offline</small></div>}
    {state==='running'&&<div className="twin-placing"><span className="twin-spinner"/>Fitting the structures…<small>A few minutes for a large survey</small></div>}
    {state==='failed'&&<div className="det-error">Fitting failed: {d?.state?.error}</div>}
-   {!state&&d&&<div className="twin-placing idle">This model's structures are not fitted yet.</div>}
+   {!state&&d&&<div className="twin-placing idle">No CAD for this model yet.</div>}
+   {choices&&<div className="cad-sources"><b>Generate CAD from which point cloud?</b>{choices.map(c=><button key={c.model_id} className="cad-source" onClick={()=>start(c)}>
+     <span>{c.label}</span><small>{c.points?`${(c.points/1e6).toFixed(1)} M points · `:''}{c.metric?'in metres':'scale will be detected'} · {c.on_map?'on the map':c.source==='photos'&&c.note?.startsWith('scale and map')?'map position will be detected':'this model only'}</small></button>)}
+    <button className="btn outline" onClick={()=>setChoices(null)}>Cancel</button></div>}
+   {note&&<div className="twin-placing idle">{note}</div>}
    {state==='done'&&!views.length&&<div className="twin-placing idle">No monopoles found in this model.</div>}
    {st.error&&<p className="det-error">{st.error}</p>}
    {views.length>0&&<div className="twin-scroll-list">{views.map(v=>{const n=changeCount(v);
@@ -79,7 +94,7 @@ export function StructureList({st,site,selected,onSelect,readOnly}:{st:Structure
     {d?.not_found.map(x=><div key={x.structure.id} className="tree-asset structure-missing"><i className="dot poor"/><div><b>{x.structure.label}</b><small>not found in this survey</small></div></div>)}
    </div>}
    <div className="structure-actions">
-    {!readOnly&&<button className="btn outline" onClick={st.refit} disabled={state==='queued'||state==='running'}><RotateCw size={13}/>Refit structures</button>}
+    {!readOnly&&<button className="btn outline" onClick={generate} disabled={asking||WORKING.includes(state||'')} title="Fit the CAD model to this inspection's point cloud (LAS or photo-built)"><Wand2 size={13}/>Generate CAD</button>}
     {site&&views.length>0&&<button className="btn outline" onClick={()=>downloadStructureChanges(site.id,site.code).catch(()=>{})}><Download size={13}/>Change table</button>}
    </div>
   </div>

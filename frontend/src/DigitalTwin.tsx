@@ -146,7 +146,7 @@ export default function DigitalTwin({site,inspections,assets,selected,onPick,onO
     <div className="twin-section-body twin-scroll-list">{assets.map(a=><button key={a.id} className={'tree-asset '+(selected?.id===a.id?'chosen':'')} onClick={()=>onPick(a.id)}><i className={'dot '+a.condition.toLowerCase()}/><div><b>{a.code}</b><small>{a.category}</small></div></button>)}</div>
    </details>}
 
-   {st.lidar&&<StructureList st={st} site={site} selected={selectedStructure} onSelect={pickStructure} readOnly={readOnly}/>}
+   {st.lidar&&<StructureList st={st} site={site} model={model} selected={selectedStructure} onSelect={pickStructure} onModel={id=>{setSelectedModel(id);setInsFilter(models.find(m=>m.id===id)?.inspection_id??null)}} readOnly={readOnly}/>}
    {realModel&&<details className="twin-explorer-section twin-equipment-section" open>
     <summary><span>3D equipment</span><b>{visibleRegs.length}/{registrations.length}</b><ChevronDown size={14}/></summary>
     <div className="twin-section-body">
