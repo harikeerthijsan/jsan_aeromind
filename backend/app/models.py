@@ -253,6 +253,8 @@ class Structure(Base):
     ground_z: Mapped[float | None] = mapped_column(Float, nullable=True)  # ground at the base, survey heights
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    scope: Mapped[str | None] = mapped_column(String(16), nullable=True)  # null / 'site' | 'model': fitted on a photo model that could not be
+    # placed on the map, so it is that model's only and never matched to other surveys
 
 class StructureFit(Base):
     # A structure as measured in one LiDAR model: tracked values (params) and the CAD members the 3D Twin draws (geometry,
@@ -267,4 +269,6 @@ class StructureFit(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     params: Mapped[dict] = mapped_column(JSON, default=dict)
     geometry: Mapped[list] = mapped_column(JSON, default=list)
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True)  # null / 'lidar' | 'photos': the cloud it was fitted to
+    frame: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # photo models: {'to_viewer': 4x4} from the fit's metres to the viewer
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

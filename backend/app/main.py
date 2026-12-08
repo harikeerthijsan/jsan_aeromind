@@ -1098,9 +1098,12 @@ def _scale_prepare(db,model_id):
     return {'work':f'{m.inspection_id}_{m.job_id}','photos':_photo_keys(db.scalars(select(Media).where(Media.id.in_(job.media_ids or []))).all() if job else [])}
 gpu.register('model_scale',prepare=_scale_prepare,apply=lambda db,result,model_id:_set_scale(db,db.get(Model3D,model_id),result),lane='quick')
 @app.put('/api/v1/models/{model_id}/scale')
-def set_model_scale(model_id:int,data:ScaleIn,db:Session=Depends(get_db)):
-    """Manual calibration: a reviewer measured something of known length (e.g. a 2.6 m antenna) in the model."""
-    return _set_scale(db,_completed_model(db,model_id),{'method':'manual',**data.model_dump(exclude_none=True)})
+def set_model_scale(model_id:int,data:ScaleIn,background:BackgroundTasks,db:Session=Depends(get_db)):
+    """Manual calibration: a reviewer measured something of known length (e.g. a 2.6 m antenna) in the model. A Generate CAD
+    waiting for a scale then goes on."""
+    m=_completed_model(db,model_id);out=_set_scale(db,m,{'method':'manual',**data.model_dump(exclude_none=True)})
+    if ((m.quality or {}).get('structures_fit') or {}).get('state')=='needs_scale':_fit_state(db,m,'queued');gpu.start(background,'fit_structures',model_id=model_id)
+    return out
 @app.delete('/api/v1/models/{model_id}/scale',status_code=204)
 def clear_model_scale(model_id:int,db:Session=Depends(get_db)):
     _set_scale(db,_completed_model(db,model_id),None);return Response(status_code=204)
@@ -1260,37 +1263,92 @@ def _fit_state(db,model,state,**info):
     """Fitting progress on the model (quality.structures_fit), like the 3D-box state: queued | running | done | failed."""
     model.quality={**(model.quality or {}),'structures_fit':{'state':state,'at':now().isoformat(),**info}};db.commit()
 def _model_dir(model):return (model.quality or {}).get('source_model_dir') or f'{model.inspection_id}_{model.job_id}'
+def _cad_source(m):
+    """What a model's cloud is: 'lidar' (an uploaded LAS / point cloud), 'photos' (built by COLMAP from the photos) or None."""
+    src=(m.quality or {}).get('source');return 'lidar' if src=='pointcloud' else 'photos' if src in (None,'photos') else None
+Z_UP=[[1,0,0],[0,0,-1],[0,1,0]]  # viewer (x, y up, z) -> (x, -z, y): z up
+def _photo_frame(m):
+    """A photo model's fit frame: (viewer -> metres 4x4, origin in the CRS or None, CRS). On the map (usable georef): CRS
+    metres less a rounded origin, like a LiDAR model's; otherwise metres round the model's centre, z up (this model only)."""
+    import numpy as np
+    q=m.quality or {};g=q.get('georef') or {}
+    if g.get('usable'):
+        A=np.asarray(g['matrix'],float);o=np.round(A@[0,0,0,1])[:3];A[:3,3]-=o;return A,o.tolist(),g.get('crs')
+    A=np.eye(4);A[:3,:3]=float(q['scale']['m_per_unit'])*np.asarray(Z_UP,float);return A,None,None
 def _fit_prepare(db,model_id):
-    m=db.get(Model3D,model_id);q=(m.quality or {}) if m else {};pc=q.get('pointcloud') or {};origin=pc.get('origin')
-    if not m or m.status!='completed' or q.get('source')!='pointcloud':raise HTTPException(404,'Completed LiDAR point-cloud model not found')
+    m=db.get(Model3D,model_id);q=(m.quality or {}) if m else {};src=_cad_source(m) if m else None;files=q.get('files') or {}
+    if not m or m.status!='completed' or not src:raise HTTPException(404,'Completed point-cloud model not found')
+    cloud=f"{_model_dir(m)}/{files.get('dense_ply','dense/fused.ply')}"
+    if src=='photos':  # COLMAP coordinates -> viewer (its transform) -> metres, z up (and on the map when placed there)
+        import numpy as np
+        if not files.get('dense_ply') or not q.get('scale'):raise HTTPException(409,'This photo model needs a dense cloud and a scale')
+        A,_,_=_photo_frame(m);T=np.asarray(q.get('transform') or np.eye(4),float)
+        _fit_state(db,m,'running');return {'cloud':cloud,'seeds':None,'to_metric':(A@T).round(9).tolist()}
+    pc=q.get('pointcloud') or {};origin=pc.get('origin')
     if not origin:raise HTTPException(409,'This model has no point-cloud origin')
     seeds=[[s['x']-origin[0],s['y']-origin[1]] for s in ((pc.get('cameras') or {}).get('structures') or [])]  # where the photos look
     _fit_state(db,m,'running')
-    return {'cloud':f"{_model_dir(m)}/{(q.get('files') or {}).get('dense_ply','dense/fused.ply')}",'seeds':seeds or None}
+    return {'cloud':cloud,'seeds':seeds or None}
 def _structure_label(n):return 'Pole '+(chr(65+n) if n<26 else str(n+1))
 def _fit_apply(db,result,model_id):
     """Each fitted structure becomes a fit of a known structure at the site (nearest within STRUCTURE_MATCH_M, one each, same
-    coordinate system) or a new one, labelled west to east. Structures not seen in this survey are left alone (not retired)."""
-    m=db.get(Model3D,model_id);ins=db.get(Inspection,m.inspection_id);pc=(m.quality or {}).get('pointcloud') or {};o=pc.get('origin') or [0,0,0];crs=pc.get('crs')
-    found=result.get('structures') or [];E=[(o[0]+r['xy'][0],o[1]+r['xy'][1]) for r in found]
-    known=db.scalars(select(Structure).where(Structure.site_id==ins.site_id,Structure.retired_at.is_(None),Structure.crs==crs if crs else Structure.crs.is_(None))).all()
+    coordinate system) or a new one, labelled west to east. Structures not seen in this survey are left alone (not retired).
+    A photo model that could not be placed on the map gets structures of its own (scope 'model'), reused when refitted."""
+    import numpy as np
+    m=db.get(Model3D,model_id);ins=db.get(Inspection,m.inspection_id);src=_cad_source(m);frame=None
+    if src=='photos':A,o,crs=_photo_frame(m);frame={'to_viewer':np.linalg.inv(A).round(9).tolist()}
+    else:pc=(m.quality or {}).get('pointcloud') or {};o=pc.get('origin') or [0,0,0];crs=pc.get('crs')
+    on_map=o is not None;o=o or [0,0,0];found=result.get('structures') or [];E=[(o[0]+r['xy'][0],o[1]+r['xy'][1]) for r in found]
+    site_scope=or_(Structure.scope.is_(None),Structure.scope=='site')
+    if on_map:known=db.scalars(select(Structure).where(Structure.site_id==ins.site_id,Structure.retired_at.is_(None),site_scope,Structure.crs==crs if crs else Structure.crs.is_(None))).all()
+    else:known=db.scalars(select(Structure).where(Structure.scope=='model',Structure.id.in_(select(StructureFit.structure_id).where(StructureFit.model_id==model_id)))).all()
     pairs=sorted((math.hypot(e[0]-s.easting,e[1]-s.northing),i,s.id) for i,e in enumerate(E) for s in known)
     match,taken={},set()
     for d,i,sid in pairs:
         if d<=STRUCTURE_MATCH_M and i not in match and sid not in taken:match[i]=sid;taken.add(sid)
-    n=db.scalar(select(func.count()).select_from(Structure).where(Structure.site_id==ins.site_id)) or 0
+    n=(db.scalar(select(func.count()).select_from(Structure).where(Structure.site_id==ins.site_id,site_scope)) or 0) if on_map else len(known)
     for i in sorted((i for i in range(len(found)) if i not in match),key=lambda i:E[i][0]):  # new ones, west to east
-        r=found[i];s=Structure(site_id=ins.site_id,label=_structure_label(n),kind=r.get('kind') or 'monopole',easting=E[i][0],northing=E[i][1],crs=crs,ground_z=o[2]+r['ground_z'])
+        r=found[i];s=Structure(site_id=ins.site_id,label=_structure_label(n)+('' if on_map else ' (this model)'),kind=r.get('kind') or 'monopole',
+                               easting=E[i][0],northing=E[i][1],crs=crs,ground_z=o[2]+r['ground_z'],scope=None if on_map else 'model')
         db.add(s);db.flush();match[i]=s.id;n+=1
     db.execute(delete(StructureFit).where(StructureFit.model_id==model_id))  # a refit replaces this model's fits
     for i,r in enumerate(found):
         db.add(StructureFit(structure_id=match[i],model_id=model_id,inspection_id=m.inspection_id,fitter_version=result.get('fitter_version') or '?',
-                            status=r['status'],note=r.get('note'),params=r.get('params') or {},geometry=r.get('geometry') or []))
+                            status=r['status'],note=r.get('note'),params=r.get('params') or {},geometry=r.get('geometry') or [],source=src,frame=frame))
     db.commit();_fit_state(db,m,'done',found=len(found),fitter_version=result.get('fitter_version'));return {'model_id':model_id,'structures':len(found)}
 def _fit_fail(db,error,model_id):
     m=db.get(Model3D,model_id)
     if m:_fit_state(db,m,'failed',error=str((error or {}).get('detail') or error)[:500])
 gpu.register('fit_structures',prepare=_fit_prepare,apply=_fit_apply,fail=_fit_fail)
+def _site_crs(db,site_id):
+    """The CRS of the site's LiDAR surveys (photo models are placed in it), or None."""
+    for m in db.scalars(select(Model3D).join(Inspection,Inspection.id==Model3D.inspection_id).where(Inspection.site_id==site_id,Model3D.status=='completed').order_by(Model3D.id.desc())):
+        if (crs:=((m.quality or {}).get('pointcloud') or {}).get('crs')):return crs
+    return None
+def _continue_fit(db,m):
+    """Fit now that the photo model has a scale (queued on the worker; run here when there is none)."""
+    _fit_state(db,m,'queued')
+    if gpu.REMOTE:gpu.submit('fit_structures',{'model_id':m.id})
+    else:gpu.run_local('fit_structures',{'model_id':m.id})
+def _georef_prepare(db,model_id,then_fit=False):
+    m=_completed_model(db,model_id);job=db.get(Job,m.job_id)
+    return {'work':_model_dir(m),'photos':_photo_keys(db.scalars(select(Media).where(Media.id.in_(job.media_ids or []))).all() if job else []),
+            'crs':_site_crs(db,db.get(Inspection,m.inspection_id).site_id)}
+def _georef_apply(db,result,model_id,then_fit=False):
+    m=db.get(Model3D,model_id);q=dict(m.quality or {});q['georef']={**result['georef'],'at':now().isoformat()}
+    if not q.get('scale'):q['scale']={**result['scale'],'set_at':now().isoformat()}
+    m.quality=q;db.commit()
+    if then_fit:_continue_fit(db,m)
+    return q['georef']
+def _georef_fail(db,error,model_id,then_fit=False):
+    """No usable GPS: remembered (not tried again on every Generate); the fit continues in metres if a scale exists, else waits for one."""
+    m=db.get(Model3D,model_id)
+    if not m:return
+    why=str((error or {}).get('detail') or error)[:500];q=dict(m.quality or {});q['georef']={'usable':False,'note':why,'at':now().isoformat()};m.quality=q;db.commit()
+    if not then_fit:return
+    if q.get('scale'):_continue_fit(db,m)
+    else:_fit_state(db,m,'needs_scale',error=why)
+gpu.register('model_georef',prepare=_georef_prepare,apply=_georef_apply,fail=_georef_fail)
 def auto_fit(db,model)->bool:
     """Fit the structures as soon as a LiDAR model is built, so the 3D Twin can show them without anyone pressing Refit."""
     try:
@@ -1303,10 +1361,18 @@ def auto_fit(db,model)->bool:
         print(f'Structure fit for model {getattr(model,"id",None)} not queued: {e}',flush=True);return False
 @app.post('/api/v1/models/{model_id}/fit-structures',status_code=202)
 def fit_structures(model_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
-    """Fit (again) the monopoles in a LiDAR point-cloud model: CAD members for the 3D Twin and values compared between surveys."""
+    """Generate CAD: fit (again) the monopoles in a point-cloud model, LiDAR or photo-built (dense); a photo model is first
+    scaled and placed on the map from its photos' GPS. CAD members for the 3D Twin and values compared between surveys."""
     m=db.get(Model3D,model_id)
     if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
-    if (m.quality or {}).get('source')!='pointcloud':raise HTTPException(400,'Fitting structures needs a LiDAR point-cloud model')
+    src=_cad_source(m);q=m.quality or {}
+    if not src:raise HTTPException(400,'Fitting structures needs a point-cloud model')
+    if src=='photos':  # scaled and placed on the map first (from the photos' GPS / RTK), once
+        if not (q.get('files') or {}).get('dense_ply'):raise HTTPException(400,'Build the dense photo model first: structures are fitted to its dense point cloud')
+        if 'georef' not in q:
+            _fit_state(db,m,'preparing',step='scale');gpu.start(background,'model_georef',model_id=model_id,then_fit=True);return {'model_id':model_id,'state':'preparing'}
+        if not q.get('scale'):
+            _fit_state(db,m,'needs_scale',error=(q.get('georef') or {}).get('note') or 'the model has no scale');return {'model_id':model_id,'state':'needs_scale'}
     _fit_state(db,m,'queued');gpu.start(background,'fit_structures',model_id=model_id);return {'model_id':model_id,'state':'queued'}
 def _model_frame(db,model_id):
     """(origin, crs) of a LiDAR model: its members are in metres from this origin."""
@@ -1321,6 +1387,8 @@ def _previous_fit(db,fit):
         StructureFit.structure_id==fit.structure_id,StructureFit.inspection_id!=fit.inspection_id,StructureFit.status.in_(('ok','partial')),
         or_(Inspection.created_at<ins.created_at,and_(Inspection.created_at==ins.created_at,Inspection.id<ins.id)))).all()
     if not earlier:return None,'no earlier survey of this structure'
+    src=fit.source or 'lidar';earlier=[f for f in earlier if (f.source or 'lidar')==src]  # photogrammetry noise is not a change
+    if not earlier:return None,f"the earlier survey was measured with {'LiDAR' if src=='photos' else 'photos'}: not compared"
     same=[f for f in earlier if f.fitter_version==fit.fitter_version]
     if not same:return None,'the earlier survey was fitted with another version of the fitter: refit it to compare'
     return max(same,key=lambda f:_survey_key(db,f)),None
@@ -1350,7 +1418,8 @@ def _fit_view(db,fit):
         changes=compare(prev.params or {},fit.params or {})
     elif reason.startswith('no earlier') and _earlier_fitted(db,s.site_id,fit.inspection_id):changes=[_new_change()]  # the site was surveyed before, without it
     return {'structure':to_dict(s),'fit':{'id':fit.id,'model_id':fit.model_id,'inspection_id':fit.inspection_id,'fitter_version':fit.fitter_version,
-            'status':fit.status,'note':fit.note,'params':fit.params,'geometry':fit.geometry},'previous':previous,'previous_reason':reason,'changes':changes}
+            'status':fit.status,'note':fit.note,'params':fit.params,'geometry':fit.geometry,'source':fit.source or 'lidar','frame':fit.frame},
+            'previous':previous,'previous_reason':reason,'changes':changes}
 def _earlier_fitted(db,site_id,inspection_id):
     ins=db.get(Inspection,inspection_id)
     return bool(db.scalar(select(func.count()).select_from(StructureFit).join(Inspection,Inspection.id==StructureFit.inspection_id).where(
@@ -1358,7 +1427,7 @@ def _earlier_fitted(db,site_id,inspection_id):
 def _not_found(db,site_id,inspection_id,present):
     """Structures at the site fitted in an earlier survey but not in this one: [(structure, its latest earlier fit)]."""
     ins=db.get(Inspection,inspection_id);out=[]
-    for s in db.scalars(select(Structure).where(Structure.site_id==site_id,Structure.retired_at.is_(None),Structure.id.not_in(present or [-1]))).all():
+    for s in db.scalars(select(Structure).where(Structure.site_id==site_id,Structure.retired_at.is_(None),or_(Structure.scope.is_(None),Structure.scope=='site'),Structure.id.not_in(present or [-1]))).all():
         fits=[f for f in db.scalars(select(StructureFit).where(StructureFit.structure_id==s.id)).all() if _survey_key(db,f)[:2]<(ins.created_at,ins.id)]
         if fits:out.append((s,max(fits,key=lambda f:_survey_key(db,f))))
     return out
@@ -1377,13 +1446,14 @@ def _confirm_by_photos(db,m,views):
     are confirmed as soon as the 3D box placement finishes. Candidates are in viewer space ([x, z, y] in the viewer);
     the model's transform maps its metres there."""
     import numpy as np
-    M=(m.quality or {}).get('transform');near={c:[] for c,_ in PHOTO_CONFIRMS.values()}
-    if M:
-        inv=np.linalg.inv(np.asarray(M,float))
-        for r in db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==m.id,RegistrationCandidate.status!='rejected',
-                                                                RegistrationCandidate.class_name.in_(list(near)))):
-            near[r.class_name].append(((inv@[r.x,r.z,r.y,1.0])[:3],r.evidence_count or 0))
+    M=(m.quality or {}).get('transform');viewer={c:[] for c,_ in PHOTO_CONFIRMS.values()}
+    for r in db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==m.id,RegistrationCandidate.status!='rejected',
+                                                            RegistrationCandidate.class_name.in_(list(viewer)))):
+        viewer[r.class_name].append(([r.x,r.z,r.y,1.0],r.evidence_count or 0))
     for v in views:
+        to_viewer=(v['fit'].get('frame') or {}).get('to_viewer') or M  # the fit's metres -> viewer (photo fits), else the model's transform
+        inv=np.linalg.inv(np.asarray(to_viewer,float)) if to_viewer else None
+        near={c:[((inv@p)[:3],k) for p,k in rows] if inv is not None else [] for c,rows in viewer.items()}
         params=json.loads(json.dumps(v['fit']['params'] or {}))
         for key,(cls,tol) in PHOTO_CONFIRMS.items():
             for i,item in enumerate(params.get(key) or []):
@@ -1392,6 +1462,24 @@ def _confirm_by_photos(db,m,views):
                 item['type']={'source':'photos' if n else 'shape','detections':n}
         v['fit']['params']=params
     return views
+@app.get('/api/v1/inspections/{inspection_id}/cad-sources')
+def cad_sources(inspection_id:int,db:Session=Depends(get_db)):
+    """The clouds Generate CAD can use for this inspection: its newest completed LiDAR model and newest photo model."""
+    out,seen=[],set()
+    for m in db.scalars(select(Model3D).where(Model3D.inspection_id==inspection_id,Model3D.status=='completed').order_by(Model3D.id.desc())):
+        src=_cad_source(m);q=m.quality or {};files=q.get('files') or {}
+        if not src or src in seen:continue
+        seen.add(src);fit=q.get('structures_fit')
+        if src=='lidar':
+            names=', '.join(PurePosixPath(f).stem for f in (q.get('pointcloud') or {}).get('files') or [])[:60]
+            out.append({'model_id':m.id,'source':'lidar','label':f'LiDAR point cloud ({names})' if names else 'LiDAR point cloud','points':q.get('dense_points') or (q.get('pointcloud') or {}).get('points_used'),
+                        'metric':True,'on_map':True,'ready':bool(files.get('dense_ply')),'note':None,'fit':fit});continue
+        dense,g=bool(files.get('dense_ply')),q.get('georef')
+        note=('build the dense model first' if not dense else 'scale and map position will be detected first' if g is None
+              else None if g.get('usable') else (g.get('note') or 'not placed on the map')+('' if q.get('scale') else ': set the scale by measuring a known length'))
+        out.append({'model_id':m.id,'source':'photos','label':f"Photo model ({q.get('registered_images') or '?'} photos, {'dense' if dense else 'sparse only'})",
+                    'points':q.get('dense_points') or q.get('sparse_points'),'metric':bool(q.get('scale')),'on_map':bool(g and g.get('usable')),'ready':dense,'note':note,'fit':fit})
+    return out
 @app.get('/api/v1/models/{model_id}/structures')
 def model_structures(model_id:int,db:Session=Depends(get_db)):
     """The structures fitted in this model (CAD members, measured values), each with the previous survey and what changed."""

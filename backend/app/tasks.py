@@ -456,13 +456,16 @@ def register_assets(payload, progress=None):
     return [plain(c) for c in out]
 
 def fit_structures(payload, progress=None):
-    """payload: {'cloud': model file under RECON_DIR, 'seeds': [[x, y], ...] (model-local) | None} -> {'fitter_version', 'structures'}"""
+    """payload: {'cloud': model file under RECON_DIR, 'seeds': [[x, y], ...] (model-local) | None, 'to_metric': 4x4 (photo models)}
+    -> {'fitter_version', 'structures'}"""
     import numpy as np
     from . import structure_fit  # numpy + scipy: the worker has them, the Railway server does not
     path = storage.fetch(reconstruct.RECON_DIR / payload['cloud'])
     if not path.is_file(): raise HTTPException(404, f"Point cloud {payload['cloud']} not found")
     progress and progress('fitting', 20, 'Reading the point cloud')
     cloud = reconstruct.read_ply(path); P = cloud['points']
+    if payload.get('to_metric') is not None:  # a photo model: its COLMAP coordinates -> metres, z up (on the map when placed there)
+        A = np.asarray(payload['to_metric'], float); P = np.asarray(P, float) @ A[:3, :3].T + A[:3, 3]
     colors = cloud['colors'] if cloud['colors'] is not None else np.full((len(P), 3), 128, np.uint8)  # grey: nothing counts as foliage
     progress and progress('fitting', 50, 'Fitting the structures')
     return {'fitter_version': structure_fit.FITTER_VERSION, 'structures': plain(structure_fit.fit(P, colors, payload.get('seeds')))}

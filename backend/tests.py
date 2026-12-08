@@ -1954,7 +1954,7 @@ def test_fit_structures_refuses_photo_models_and_records_failures(monkeypatch):
     with TestClient(app) as client, SessionLocal() as db:
         site_id, (i1, _) = _structures_site(db, 'FITX')
         photo = Model3D(inspection_id=i1, status='completed', quality={}); db.add(photo); db.commit()
-        r = client.post(f'/api/v1/models/{photo.id}/fit-structures'); assert r.status_code == 400 and 'LiDAR' in r.json()['detail']
+        r = client.post(f'/api/v1/models/{photo.id}/fit-structures'); assert r.status_code == 400 and 'dense' in r.json()['detail']  # photo models: dense ones only
         m = _lidar_model(db, i1); client.post(f'/api/v1/models/{m}/fit-structures')
         db.expire_all(); mm = db.get(Model3D, m); st = mm.quality['structures_fit']
         assert st['state'] == 'failed' and 'cloud file missing' in st['error'] and mm.status == 'completed'
@@ -2372,3 +2372,105 @@ def test_model_georef_task(monkeypatch):
     monkeypatch.setattr(tasks, '_cams_positions', lambda work, keys: (cams[:2], {}))
     with pytest.raises(HTTPException) as e: tasks.model_georef({'work': '4_7', 'photos': [], 'crs': None})
     assert e.value.status_code == 422 and 'GPS position' in e.value.detail
+
+def _photo_model(db, inspection_id, dense=True, scale=None, georef=None):
+    """A completed COLMAP model (photos) with an identity viewer transform."""
+    from app.models import Job, Model3D
+    job = Job(inspection_id=inspection_id, status='completed', progress=100, stage='done'); db.add(job); db.flush()
+    files = {'sparse_ply': 'sparse.ply', 'web_points': 'web/points.ply', 'web_cameras': 'web/cameras.json', **({'dense_ply': 'dense/fused.ply'} if dense else {})}
+    q = {'files': files, 'dense': dense, 'registered_images': 120, 'dense_points': 5_000_000 if dense else None, 'transform': [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+         **({'scale': scale} if scale else {}), **({'georef': georef} if georef else {})}
+    m = Model3D(inspection_id=inspection_id, job_id=job.id, status='completed', dense=dense, quality=q); db.add(m); db.commit(); return m.id
+
+E0, N0, H0 = 381253.0, 391329.0, 32.0
+GEO = [[2, 0, 0, E0], [0, 0, -2, N0], [0, 2, 0, H0], [0, 0, 0, 1]]  # viewer (Y up, 2 m per unit) -> BNG metres
+
+def test_cad_sources_lists_the_newest_model_of_each_source():
+    from app.database import SessionLocal
+    with TestClient(app) as client, SessionLocal() as db:
+        _, (i1, i2) = _structures_site(db, 'SRC')
+        lidar = _lidar_model(db, i1); _photo_model(db, i1); newest = _photo_model(db, i1, dense=False)
+        rows = client.get(f'/api/v1/inspections/{i1}/cad-sources').json()
+        assert [(r['source'], r['model_id']) for r in rows] == [('photos', newest), ('lidar', lidar)]
+        assert rows[1]['ready'] and rows[1]['metric'] and rows[1]['on_map'] and not rows[0]['ready'] and 'dense' in rows[0]['note']
+        p = _photo_model(db, i2); r = client.get(f'/api/v1/inspections/{i2}/cad-sources').json()
+        assert len(r) == 1 and r[0]['model_id'] == p and r[0]['ready'] and not r[0]['metric'] and not r[0]['on_map'] and 'detected first' in r[0]['note']
+
+def test_generate_cad_on_a_photo_model_places_it_then_fits(monkeypatch):
+    import numpy as np
+    from sqlalchemy import select
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Model3D, Structure, StructureFit
+    seen = {}
+    def georef(payload, progress=None):
+        seen['georef'] = payload
+        return {'scale': {'m_per_unit': 2.0, 'method': 'gps_rtk'}, 'georef': {'crs': CRS_BNG, 'matrix': GEO, 'residual_m': .03, 'rtk': True, 'cameras': 40, 'usable': True, 'note': None}}
+    def fit(payload, progress=None): seen['fit'] = payload; return {'fitter_version': 'monopole-4', 'structures': [_fake_fit((-16.0, 9.0))]}
+    monkeypatch.setitem(tasks.COMPUTE, 'model_georef', georef); monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', fit)
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2) = _structures_site(db, 'PHO')
+        _lidar_model(db, i1)  # the site's CRS comes from its LiDAR survey
+        S = Structure(site_id=site_id, label='Pole A', easting=E0 - 16.2, northing=N0 + 9.1, crs=CRS_BNG); db.add(S); db.commit()
+        pm = _photo_model(db, i2)
+        assert client.post(f'/api/v1/models/{pm}/fit-structures').status_code == 202
+        assert seen['georef']['crs'] == CRS_BNG
+        db.expire_all(); q = db.get(Model3D, pm).quality
+        assert q['georef']['usable'] and q['scale']['m_per_unit'] == 2.0 and q['structures_fit']['state'] == 'done'
+        A = np.asarray(seen['fit']['to_metric'])  # COLMAP -> viewer (identity here) -> BNG -> minus the origin
+        assert np.allclose(A @ [0, 0, 0, 1], [0, 0, 0, 1]) and np.allclose(A @ [1, 0, 0, 1], [2, 0, 0, 1]) and np.allclose(A @ [0, 1, 0, 1], [0, 0, 2, 1])
+        f = db.scalars(select(StructureFit).where(StructureFit.model_id == pm)).one()
+        assert f.structure_id == S.id and f.source == 'photos'
+        assert np.allclose(np.asarray(f.frame['to_viewer']) @ [2, 0, 0, 1], [1, 0, 0, 1])
+        view = client.get(f'/api/v1/models/{pm}/structures').json()['structures'][0]
+        assert view['fit']['source'] == 'photos' and view['fit']['frame']
+
+def test_generate_cad_without_gps_needs_a_scale_then_fits_this_model_only(monkeypatch):
+    from fastapi import HTTPException
+    from sqlalchemy import select
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Model3D, Structure, StructureFit
+    def no_gps(payload, progress=None): raise HTTPException(422, 'Cannot detect the scale and map position: only 0 photo(s) have a GPS position')
+    monkeypatch.setitem(tasks.COMPUTE, 'model_georef', no_gps)
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', lambda payload, progress=None: {'fitter_version': 'monopole-4', 'structures': [_fake_fit((1.0, 2.0)), _fake_fit((9.0, 2.0))]})
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, _) = _structures_site(db, 'NOGPS'); pm = _photo_model(db, i1)
+        client.post(f'/api/v1/models/{pm}/fit-structures')
+        db.expire_all(); st = db.get(Model3D, pm).quality['structures_fit']
+        assert st['state'] == 'needs_scale' and 'GPS position' in st['error']
+        assert client.put(f'/api/v1/models/{pm}/scale', json={'m_per_unit': 3.0}).status_code == 200
+        db.expire_all(); assert db.get(Model3D, pm).quality['structures_fit']['state'] == 'done'
+        rows = db.scalars(select(Structure).where(Structure.site_id == site_id)).all()
+        assert sorted(s.label for s in rows) == ['Pole A (this model)', 'Pole B (this model)'] and all(s.scope == 'model' for s in rows)
+        ids = sorted(f.structure_id for f in db.scalars(select(StructureFit).where(StructureFit.model_id == pm)))
+        client.post(f'/api/v1/models/{pm}/fit-structures')  # refit: the same model-only structures again
+        db.expire_all(); assert sorted(f.structure_id for f in db.scalars(select(StructureFit).where(StructureFit.model_id == pm))) == ids
+        assert len(db.scalars(select(Structure).where(Structure.site_id == site_id)).all()) == 2
+        sparse = _photo_model(db, i1, dense=False); r = client.post(f'/api/v1/models/{sparse}/fit-structures')
+        assert r.status_code == 400 and 'dense' in r.json()['detail']
+
+def test_changes_are_compared_only_within_one_source():
+    from datetime import timedelta
+    from app.database import SessionLocal
+    from app.models import Inspection, Structure, StructureFit
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2) = _structures_site(db, 'SAME'); db.get(Inspection, i1).created_at = now_utc() - timedelta(days=30); db.commit()
+        a = _lidar_model(db, i1); b = _photo_model(db, i2, scale={'m_per_unit': 2.0}, georef={'crs': CRS_BNG, 'matrix': GEO, 'usable': True})
+        S = Structure(site_id=site_id, label='Pole A', easting=E0, northing=N0, crs=CRS_BNG); db.add(S); db.flush()
+        geo = [{'type': 'frustum', 'ref': 'shaft', 'p0': [0, 0, 0], 'p1': [0, 0, 13], 'r0': .3, 'r1': .2}]
+        db.add(StructureFit(structure_id=S.id, model_id=a, inspection_id=i1, fitter_version='monopole-4', status='ok', params=_params(), geometry=geo))
+        db.add(StructureFit(structure_id=S.id, model_id=b, inspection_id=i2, fitter_version='monopole-4', status='ok', params=_params(height=15.9), geometry=geo, source='photos')); db.commit()
+        v = client.get(f'/api/v1/models/{b}/structures').json()['structures'][0]
+        assert v['previous'] is None and 'LiDAR' in v['previous_reason'] and v['changes'] == []
+
+def test_fit_structures_worker_puts_a_photo_cloud_in_metres(tmp_path, monkeypatch):
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import tasks, reconstruct
+    monkeypatch.setattr(reconstruct, 'RECON_DIR', tmp_path)
+    P, C = _pole_cloud(np.random.default_rng(40))  # metres, z up
+    S = 2.0 * np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]])  # viewer (Y up, 2 m per unit) -> metres
+    (tmp_path / 'm' / 'dense').mkdir(parents=True); reconstruct.write_ply(tmp_path / 'm' / 'dense' / 'fused.ply', (P @ np.linalg.inv(S).T).astype(np.float32), C)
+    to_metric = np.eye(4); to_metric[:3, :3] = S
+    out = tasks.fit_structures({'cloud': 'm/dense/fused.ply', 'seeds': None, 'to_metric': to_metric.tolist()})
+    assert len(out['structures']) == 1 and abs(out['structures'][0]['params']['height'] - 15.2) < .05
