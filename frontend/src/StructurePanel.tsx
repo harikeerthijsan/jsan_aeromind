@@ -84,7 +84,7 @@ export function StructureList({st,site,model,selected,onSelect,onModel,readOnly}
      <span>{c.label}</span><small>{c.points?`${(c.points/1e6).toFixed(1)} M points · `:''}{c.metric?'in metres':'scale will be detected'} · {c.on_map?'on the map':c.source==='photos'&&c.note?.startsWith('scale and map')?'map position will be detected':'this model only'}</small></button>)}
     <button className="btn outline" onClick={()=>setChoices(null)}>Cancel</button></div>}
    {note&&<div className="twin-placing idle">{note}</div>}
-   {state==='done'&&!views.length&&<div className="twin-placing idle">No monopoles found in this model.</div>}
+   {state==='done'&&!views.length&&<div className="twin-placing idle">No monopole found in this model<small>{/lattice/i.test(site?.tower_type||'')?`The site is recorded as a lattice tower: only monopoles are modelled so far.`:'Only monopoles are modelled so far (not lattice towers), and a pole needs points along at least 6 m of its height.'}</small></div>}
    {st.error&&<p className="det-error">{st.error}</p>}
    {views.length>0&&<div className="twin-scroll-list">{views.map(v=>{const n=changeCount(v);
     return <button key={v.structure.id} className={'tree-asset '+(selected===v.structure.id?'chosen':'')} onClick={()=>onSelect(v.structure.id)}>
