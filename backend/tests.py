@@ -1684,7 +1684,7 @@ def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shr
     panel to the top, with horizontal rails joining the panel backs at the heights in rails.
     The newer parts take compass bearings (0 = north, clockwise) and positions in metres east / north of the base:
     ladder=(bearing, z0, z1, width, offset, pitch): two rails `offset` off the surface, rungs every pitch;
-    rrus=[(bearing, z0, z1, width, depth)]: boxes against the surface; cabinets=[(e, n, width, length, height, yaw)] on the
+    rrus=[(bearing, z0, z1, width, depth[, distance])]: boxes against the surface (or centred that far from the axis); cabinets=[(e, n, width, length, height, yaw)] on the
     ground, yaw = bearing of the length side; fence=(corners, height, gaps): posts every 2.5 m and mesh panels round the
     corners, minus gaps [(side, from, to)] (side i runs from corner i to the next); ground_r: radius of the ground disc."""
     import numpy as np
@@ -1750,8 +1750,8 @@ def _pole_cloud(rng, *, height=15.2, d_base=.64, d_top=.41, lean=(.004, 0.), shr
         foot = lambda z, side: [*(c0 + z * s + (rad(min(z, top_shaft)) + off) * u + side * w / 2 * t), z]
         for side in (-1, 1): parts.append(rod(foot(z0, side), [*(c0 + z1 * s + (top_r + off) * u + side * w / 2 * t), z1], .025, int(density * .16 * (z1 - z0))))
         for z in np_.arange(z0 + pitch / 2, z1, pitch): parts.append(rod(foot(z, -1), foot(z, 1), .015, int(density * .1 * w) + 40))
-    for b, z0, z1, w, d in rrus:
-        u = out_of(b); zm = (z0 + z1) / 2; parts.append(block(c0 + zm * s + (rad(zm) + d / 2 + .01) * u, u, z0, w, d, z1 - z0))
+    for b, z0, z1, w, d, *dist in rrus:  # against the surface, or centred `dist` from the axis (behind a head's antennas)
+        u = out_of(b); zm = (z0 + z1) / 2; parts.append(block(c0 + zm * s + (dist[0] if dist else rad(zm) + d / 2 + .01) * u, u, z0, w, d, z1 - z0))
     for e, n_, w, l, h, yaw in cabinets:  # length along the yaw bearing: 'out' is the length here
         parts.append(block(c0 + [e, n_], out_of(yaw), 0.0, w, l, h))
     if fence:
@@ -2193,3 +2193,38 @@ def test_structure_fit_ladder_into_open_head():
     p = sf.fit(*_pole_cloud(np.random.default_rng(22), height=15.4, shroud=None, antennas=ants, ladder=(210, .3, 15.0, .42, .17, .30)), seeds=[(0, 0)])[0]['params']
     assert len(p['ladders']) == 1 and abs(p['ladders'][0]['z1'] - 15.0) < .2 and _brg_diff(p['ladders'][0]['bearing'], 210) < 5
     assert len(p['antennas']) == 3
+
+def test_structure_fit_rru_ring():
+    """TWR-001's pole A: a ring of RRUs just under the antennas is RRUs, one per unit, not a collar."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    ants = [(30, 13.2, 15.4, .45, .2, .55), (150, 13.2, 15.4, .45, .2, .55), (270, 13.2, 15.4, .45, .2, .55)]
+    rrus = [(b, 12.0, 12.5, .25, .2) for b in range(10, 360, 60)]
+    p = sf.fit(*_pole_cloud(np.random.default_rng(23), height=15.6, shroud=None, antennas=ants, rrus=rrus), seeds=[(0, 0)])[0]['params']
+    assert len(p['rrus']) == 6 and all(min(_brg_diff(r['bearing'], b) for b in range(10, 360, 60)) < 5 for r in p['rrus'])
+    assert all(abs(r['z0'] - 12.0) < .1 and abs(r['z1'] - 12.5) < .1 and abs(r['width'] - .25) < .08 and abs(r['depth'] - .2) < .06 for r in p['rrus'])
+    assert not [c for c in p['collars'] if c['z1'] > 11.9 and c['z0'] < 12.6] and not p['attachments']
+
+def test_structure_fit_single_rrus_and_boxes():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(24), rrus=[(40, 10.8, 11.3, .3, .2), (200, 10.8, 11.3, .3, .2)], box=(6.4, 7.2, 40, 120, .36)), seeds=[(0, 0)])[0]['params']
+    assert sorted(round(r['bearing'] / 10) * 10 for r in p['rrus']) == [40, 200]
+    assert len(p['attachments']) == 1 and abs(p['attachments'][0]['z0'] - 6.4) < .1  # 0.8 m wide: a box, not an RRU
+
+def test_structure_fit_collar_is_not_rrus():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    p = sf.fit(*_pole_cloud(np.random.default_rng(25), collar=(11.0, .22)), seeds=[(0, 0)])[0]['params']
+    assert p['rrus'] == [] and len(p['collars']) == 1
+
+def test_structure_fit_rrus_behind_antennas():
+    """TWR-001's pole C: an RRU behind each antenna, inside the open head."""
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import structure_fit as sf
+    ants = [(30, 13.2, 15.4, .45, .2, .65), (150, 13.2, 15.4, .45, .2, .65), (270, 13.2, 15.4, .45, .2, .65)]
+    rrus = [(b, 13.7, 14.2, .25, .15, .33) for b in (30, 150, 270)]
+    p = sf.fit(*_pole_cloud(np.random.default_rng(26), height=15.6, shroud=None, antennas=ants, rrus=rrus), seeds=[(0, 0)])[0]['params']
+    assert len(p['antennas']) == 3 and len(p['rrus']) == 3
+    for r in sorted(p['rrus'], key=lambda r: r['bearing']):
+        assert min(_brg_diff(r['bearing'], b) for b in (30, 150, 270)) < 6 and abs(r['distance'] - .33) < .06 and abs(r['z0'] - 13.7) < .1 and abs(r['z1'] - 14.2) < .1

@@ -52,6 +52,13 @@ LADDER_RUNGS = 0.3              # autocorrelation at the pitch, and its lead ove
 LADDER_RAIL_GAP_M = 1.0         # rails followed up and down across gaps up to this
 LADDER_FILL = (0.25, 0.6)       # share of the width holding points: in most rows (rails), in the fullest tenth (rungs)
 LADDER_PITCH_SPREAD_M = 0.04    # the rung pitch is the same all the way up (clamps and scan stripes drift)
+RRU_DEEP_M = 0.15               # an RRU's front stands this far off the shaft (its mounting ring and cables do not)
+RRU_DIP_M = 0.03                # units touching in a ring: the outline round the pole dips at least this much between them (TWR-001)
+RRU_NEAR_HEAD_M = 3.0           # radios hang near their antennas: on the shaft, only this far below the head
+RRU_SIDES_M, RRU_H_M = (0.07, 0.55), (0.3, 0.9)   # footprint sides and height of a radio unit (not a cabinet, not a bracket); mounted
+                                # face out or edge on (TWR-001's poles A and B: 0.1-0.17 m across, 0.3-0.45 m out)
+RRU_MIN_POINTS = 150
+RRU_VOX_M = 0.05                # inside a head: clusters of points this close together
 
 
 def _foliage(colors):
@@ -201,7 +208,8 @@ def fit_one(all_points, P, xy, axis=None):
     if d_base < MIN_D_M: return failed(f'its shaft is only {d_base * 1000:.0f} mm across')
     if lean > MAX_LEAN_MM_M: return failed(f'its axis leans {lean:.0f} mm/m')
     ladders, on_ladder = _ladders(Q, z, c0, slope, p, top if head and head['kind'] == 'antennas' else shaft_top, shaft_top)  # not into a shroud
-    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top, exclude=on_ladder)
+    rrus, on_rru = _rrus(Q, z, c0, slope, p, shaft_top, head, antennas, exclude=on_ladder)
+    collars, boxes, runs = _attachments(Q, z, c0, slope, p, shaft_top, exclude=on_ladder | on_rru)
     well = [s for s in usable if s['cover'] >= WELL_SEEN_COVER]
     seen = len(well) / max(len(shaft_slices), 1); notes = []
     if seen < PARTIAL_BELOW: notes.append(f'only {seen:.0%} of its heights were seen from at least {WELL_SEEN_COVER:.0%} of the way round')
@@ -210,7 +218,7 @@ def fit_one(all_points, P, xy, axis=None):
               'shaft': {'z0': 0.0, 'z1': round(shaft_top, 3), 'd_base': round(d_base, 4),
                         'd_top': round(2 * float(np.polyval(p, shaft_top)), 4), 'rms_mm': round(float(np.sqrt((res ** 2).mean())) * 1000, 1), 'slices': len(usable)},
               'lean': {'mm_per_m': round(lean, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < LEAN_SEEN)},
-              'shroud': shroud, 'head': head, 'antennas': antennas, 'ladders': ladders, 'collars': collars, 'attachments': boxes, 'runs': runs,
+              'shroud': shroud, 'head': head, 'antennas': antennas, 'ladders': ladders, 'rrus': rrus, 'collars': collars, 'attachments': boxes, 'runs': runs,
               'coverage': {'usable_slices_pct': round(100 * len(usable) / max(len(shaft_slices), 1)), 'seen_around_pct': round(100 * seen)}}
     base = c0  # axis at the ground
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'monopole',
@@ -337,6 +345,85 @@ def _ladders(Q, z, c0, slope, taper, head_top, shaft_top):
         out.append({'bearing': round(float(b), 1), 'z0': round(float(z0), 3), 'z1': round(float(z1), 3), 'width': round(width, 3),
                     'offset': round(dist - float(np.median(r_s[m])), 3), 'rung_pitch': round(float(np.median(pitches)), 3)})
     return sorted(out, key=lambda x: x['bearing']), mask
+
+
+def _unit(pts_a, z_, b, r_surface=None):
+    """Size of one equipment unit seen from the axis at bearing b: across, up, out (from the surface when given, else its
+    own front to back) and its centre's distance from the axis."""
+    u = np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]); t = np.array([u[1], -u[0]])
+    al, ac = pts_a @ u, pts_a @ t; lo, hi = np.percentile(al, [2, 98])
+    out = float(np.percentile(np.linalg.norm(pts_a, axis=1) - r_surface, 97)) if r_surface is not None else float(hi - lo)
+    dist = float(np.median(r_surface)) + out / 2 if r_surface is not None else float((lo + hi) / 2)
+    return {'width': float(np.ptp(np.percentile(ac, [2, 98]))), 'height': float(np.ptp(np.percentile(z_, [1, 99]))), 'depth': out, 'distance': dist}
+
+
+def _rrus(Q, z, c0, slope, taper, shaft_top, head, antennas, exclude):
+    """Remote radio units, by size (RRU_SIDES_M, RRU_H_M), wherever they hang:
+    - on the shaft (TWR-001's pole A has a ring of them under its antennas, pole B two lower down): in the unrolled surface,
+      blobs whose front stands RRU_DEEP_M off it. Units touching in a ring are cut where the outline dips between them
+      (split). Bigger blobs (a combiner, a cabinet on the pole) stay boxes; a collar never stands out that far.
+    - inside an open head, between the mast and the antennas (pole C has one behind each panel): clusters of points that
+      are not on a panel.
+    Returns (rrus, mask of their points)."""
+    from scipy import ndimage
+    a = Q[:, :2] - (c0 + np.outer(z, slope)); r_s = np.polyval(taper, np.minimum(z, shaft_top)); d = np.linalg.norm(a, axis=1)
+    off = d - r_s; brg = np.degrees(np.arctan2(a[:, 0], a[:, 1])) % 360; mask = np.zeros(len(z), bool); out = []
+    sized = lambda s: RRU_SIDES_M[0] <= min(s['width'], s['depth']) and max(s['width'], s['depth']) <= RRU_SIDES_M[1] and RRU_H_M[0] <= s['height'] <= RRU_H_M[1]
+    circ = lambda v: float(np.degrees(np.angle(np.exp(1j * np.radians(v)).mean())) % 360)
+    sh = (z > max(.3, shaft_top - RRU_NEAR_HEAD_M)) & (z < shaft_top - .05) & (off > OFF_MIN_M) & (off < OFF_MAX_M) & ~exclude
+    NA, NZ = int(360 / CELL_DEG), int(shaft_top / CELL_M) + 1
+    ia = (brg / CELL_DEG).astype(int) % NA; iz = np.clip((z / CELL_M).astype(int), 0, NZ - 1)
+    deep = sh & (off > RRU_DEEP_M); img = np.zeros((NZ, NA), int); np.add.at(img, (iz[deep], ia[deep]), 1); occ = img >= 2
+    shift = int(np.argmin(occ.sum(0))); jr = (ia - shift) % NA  # columns counted from an empty bearing: nothing cut at north
+    def split(m):
+        """A blob too big for one unit: the height band where most of it stands out, then its outline round the pole (how
+        far it stands out at each bearing), cut at the dips between units (TWR-001's pole A: a dozen units touching)."""
+        dm = m & deep; rows = np.bincount(iz[dm], minlength=NZ); band = rows >= .3 * rows.max()
+        lab, _ = ndimage.label(ndimage.binary_closing(band, np.ones(5)) | band); rr = np.flatnonzero(lab == lab[np.argmax(rows)])
+        mm = m & (iz >= rr[0]) & (iz <= rr[-1]); cols = np.unique(jr[mm]); prof = np.zeros(NA)
+        for c in cols: prof[c] = np.percentile(off[mm & (jr == c)], 90)
+        prof = (np.roll(prof, 1) + 2 * prof + np.roll(prof, -1)) / 4; lo, hi = cols.min(), cols.max(); cut = np.zeros(NA, bool)
+        for c in range(lo + 1, hi):
+            cut[c] = prof[c] <= prof[c - 1] and prof[c] <= prof[c + 1] and min(prof[lo:c].max(), prof[c + 1:hi + 1].max()) - prof[c] >= RRU_DIP_M
+        seg, _ = ndimage.label(~cut[lo:hi + 1]); parts = []
+        for k in range(1, seg.max() + 1):
+            sub = mm & np.isin(jr, np.flatnonzero(seg == k) + lo)
+            if (sub & deep).sum() >= 20: zd = z[sub & deep]; parts.append(sub & (z >= np.percentile(zd, 1) - .03) & (z <= np.percentile(zd, 99) + .03))
+        return parts
+    lab, n = ndimage.label(ndimage.binary_closing(np.roll(occ, -shift, axis=1), np.ones((5, 1))) | np.roll(occ, -shift, axis=1), np.ones((3, 3)))
+    claimed = np.zeros(len(z), bool)
+    for k in range(1, n + 1):  # blobs that stand out (holes filled up and down only, so neighbours are not joined)
+        cl = np.argwhere(lab == k); m = sh & np.isin(jr, np.unique(cl[:, 1])) & (iz >= cl[:, 0].min()) & (iz <= cl[:, 0].max())
+        if m.sum() < RRU_MIN_POINTS: continue
+        s = _unit(a[m], z[m], circ(brg[m & deep]), r_s[m])
+        for sub in [m] if sized(s) else split(m) if max(s['width'], s['depth']) > RRU_SIDES_M[1] or s['height'] > RRU_H_M[1] else []:
+            sub = sub & ~claimed
+            if sub.sum() < RRU_MIN_POINTS or not (sub & deep).any(): continue
+            b = circ(brg[sub & deep]); s = _unit(a[sub], z[sub], b, r_s[sub])
+            if not sized(s): continue
+            z0, z1 = float(np.percentile(z[sub], 1)), float(np.percentile(z[sub], 99))
+            out.append({'bearing': round(b, 1), 'distance': round(s['distance'], 3), 'z0': round(z0, 3), 'z1': round(z1, 3), 'width': round(s['width'], 3), 'depth': round(s['depth'], 3)})
+            u = np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]); t = np.array([u[1], -u[0]])  # and its sides, nearer the surface
+            unit = sh & (np.abs(a @ t) <= s['width'] / 2 + .05) & (a @ u > 0) & (off <= s['depth'] + .03) & (z >= z0 - .06) & (z <= z1 + .06)
+            mask |= unit; claimed |= unit | sub
+    if head and head['kind'] == 'antennas' and antennas:
+        on_panel = np.zeros(len(z), bool)
+        for x in antennas:
+            u = np.array([np.sin(np.radians(x['bearing'])), np.cos(np.radians(x['bearing']))]); t = np.array([u[1], -u[0]])
+            on_panel |= (np.abs(a @ t) <= x['width'] / 2 + .05) & (np.abs(a @ u - x['distance']) <= x['depth'] / 2 + .03)
+        H = (z >= head['z0'] - .1) & (z <= head['z1'] + .1) & (d > head['mast_d'] / 2 + .05) & (d < max(x['distance'] for x in antennas)) & ~on_panel & ~exclude
+        if H.sum() >= RRU_MIN_POINTS:
+            idx = np.flatnonzero(H); v = np.floor(np.c_[a[idx], z[idx]] / RRU_VOX_M).astype(int); v -= v.min(0)
+            grid = np.zeros(v.max(0) + 1, bool); grid[tuple(v.T)] = True; lab, n = ndimage.label(grid, np.ones((3, 3, 3)))
+            pl = lab[tuple(v.T)]
+            for k in range(1, n + 1):
+                m = np.zeros(len(z), bool); m[idx[pl == k]] = True
+                if m.sum() < RRU_MIN_POINTS: continue
+                b = circ(brg[m]); s = _unit(a[m], z[m], b)
+                if not sized(s): continue
+                mask |= m; out.append({'bearing': round(b, 1), 'distance': round(s['distance'], 3), 'z0': round(float(np.percentile(z[m], 1)), 3),
+                                       'z1': round(float(np.percentile(z[m], 99)), 3), 'width': round(s['width'], 3), 'depth': round(s['depth'], 3)})
+    return sorted(out, key=lambda x: (x['z0'] > shaft_top, x['bearing'])), mask
 
 
 def _attachments(Q, z, c0, slope, taper, shaft_top, exclude=None):
