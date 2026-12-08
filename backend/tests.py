@@ -2272,3 +2272,31 @@ def test_structure_fit_new_members_and_version():
     assert len(cab) == 1 and cab[0]['type'] == 'box' and abs(cab[0]['center'][2] - (r['ground_z'] + c['size'][2] / 2)) < .02
     assert np.hypot(cab[0]['center'][0] - r['xy'][0] - c['center'][0], cab[0]['center'][1] - r['xy'][1] - c['center'][1]) < .01
     again = sf.fit(*cloud, seeds=[(0, 0)])[0]; assert again['params'] == p and again['geometry'] == G
+
+def test_structure_compare_ladders_rrus_cabinets():
+    import copy
+    from app.structure_compare import compare
+    items = {'ladders': [{'bearing': 190.0, 'z0': .3, 'z1': 11.5, 'width': .42, 'offset': .17, 'rung_pitch': .3}],
+             'rrus': [{'bearing': 40.0, 'distance': .35, 'z0': 12.5, 'z1': 13.0, 'width': .15, 'depth': .35},
+                      {'bearing': 160.0, 'distance': .35, 'z0': 12.5, 'z1': 13.0, 'width': .15, 'depth': .35}],
+             'cabinets': [{'center': [-3.0, 2.0], 'size': [1.0, 1.5, 1.8], 'yaw': 20.0}]}
+    def p(*mods):
+        it = copy.deepcopy(items)
+        for key, i, k, v in mods: it[key][i][k] = v
+        return _params(**it)
+    base = p(); assert compare(base, p()) == []
+    assert compare(base, p(('ladders', 0, 'z1', 11.79))) == []
+    c = compare(base, p(('ladders', 0, 'z1', 11.81))); assert _kinds(c) == {('ladder.z1', 'changed')} and c[0]['ref'] == 'ladders[0]'
+    c = compare(base, _params(**{**items, 'ladders': []})); assert _kinds(c) == {('ladder', 'removed')} and c[0]['previous_ref'] == 'ladders[0]'
+    assert compare(base, p(('rrus', 0, 'bearing', 44.9))) == []
+    assert _kinds(compare(base, p(('rrus', 0, 'bearing', 45.1)))) == {('rru.bearing', 'changed')}
+    assert compare(base, p(('rrus', 1, 'z0', 12.64))) == []
+    assert _kinds(compare(base, p(('rrus', 1, 'z0', 12.66)))) == {('rru.z0', 'changed')}
+    c = compare(base, _params(**{**items, 'rrus': items['rrus'][:1]})); assert _kinds(c) == {('rru', 'removed')} and c[0]['previous_ref'] == 'rrus[1]'
+    assert _kinds(compare(_params(**{**items, 'rrus': items['rrus'][:1]}), base)) == {('rru', 'added')}
+    assert compare(base, p(('cabinets', 0, 'center', [-3.29, 2.0]))) == []
+    c = compare(base, p(('cabinets', 0, 'center', [-3.0, 2.31]))); assert _kinds(c) == {('cabinet.center', 'changed')} and abs(c[0]['delta'] - .31) < .005
+    assert compare(base, p(('cabinets', 0, 'size', [1.14, 1.5, 1.8]))) == []
+    assert _kinds(compare(base, p(('cabinets', 0, 'size', [1.0, 1.5, 1.96])))) == {('cabinet.height', 'changed')}
+    c = compare(base, p(('cabinets', 0, 'center', [-1.0, 2.0]))); assert _kinds(c) == {('cabinet', 'added'), ('cabinet', 'removed')}  # 2 m away: another cabinet
+    assert compare(_params(), base) and all(x['kind'] == 'added' for x in compare(_params(), base))  # a monopole-2 fit had none of these lists

@@ -17,6 +17,15 @@ THRESHOLDS = {  # TWR-001, same survey, seed moved 40 cm: height +-1 mm, diamete
     'antenna_match': 15.0,     # degrees round the pole: an antenna within this of a previous one is the same antenna
     'antenna_bearing': 5.0,    # degrees round the pole: moved (its facing is not measured, see app/structure_fit.py)
     'antenna_z': 0.15,         # m: moved up or down
+    'ladder_match': 20.0,      # degrees round the pole: the same ladder
+    'ladder_z': 0.30,          # m: its bottom or top moved
+    'rru_match': 15.0,         # degrees round the pole, and RRU_MATCH_Z in height: the same RRU
+    'rru_match_z': 0.30,       # m
+    'rru_bearing': 5.0,        # degrees: moved round the pole
+    'rru_z': 0.15,             # m: moved up or down
+    'cabinet_match': 0.75,     # m between centres: the same cabinet
+    'cabinet_move': 0.30,      # m: moved
+    'cabinet_side': 0.15,      # m: a side or its height changed (replaced by another model)
 }
 LEAN_HAS_DIRECTION = 2.0       # mm/m: a smaller lean has no meaningful direction
 
@@ -88,7 +97,38 @@ def compare(prev, cur):
     _parts(out, 'run', 'runs', prev.get('runs'), cur.get('runs'),
            lambda p, c: abs(_angle(p['bearing'], c['bearing'])) if overlap(p, c) > 0 and abs(_angle(p['bearing'], c['bearing'])) <= T['bearing'] else None)
     _antennas(out, prev.get('antennas') or [], cur.get('antennas') or [])
+    _ladders_rrus_cabinets(out, prev, cur)
     return out
+
+
+def _matched(out, item, key, prev, cur, same, each):
+    """Parts matched one-to-one by same(p, c) -> score | None: each(p, c, ref) reports what changed on a matched pair; the rest
+    were added or removed."""
+    matched = _pair(prev, cur, same)
+    for i, j in matched: each(prev[i], cur[j], f'{key}[{j}]')
+    for j in sorted(set(range(len(cur))) - {j for _, j in matched}): out.append(_change(item, 'added', f'{key}[{j}]', None, cur[j]))
+    for i in sorted(set(range(len(prev))) - {i for i, _ in matched}): out.append(_change(item, 'removed', None, prev[i], None, previous_ref=f'{key}[{i}]'))
+
+
+def _ladders_rrus_cabinets(out, prev, cur):
+    """Ladders by bearing; RRUs by bearing and height; cabinets by position (metres east / north of the pole)."""
+    T = THRESHOLDS; brg = lambda p, c: abs(_angle(p['bearing'], c['bearing']))
+    def ladder(p, c, ref):
+        for k in ('z0', 'z1'): _scalar(out, f'ladder.{k}', ref, p[k], c[k], T['ladder_z'])
+    _matched(out, 'ladder', 'ladders', prev.get('ladders') or [], cur.get('ladders') or [], lambda p, c: brg(p, c) if brg(p, c) <= T['ladder_match'] else None, ladder)
+    def rru(p, c, ref):
+        _scalar(out, 'rru.bearing', ref, p['bearing'], c['bearing'], T['rru_bearing'], 'deg')
+        for k in ('z0', 'z1'): _scalar(out, f'rru.{k}', ref, p[k], c[k], T['rru_z'])
+    mid = lambda x: (x['z0'] + x['z1']) / 2
+    _matched(out, 'rru', 'rrus', prev.get('rrus') or [], cur.get('rrus') or [],
+             lambda p, c: brg(p, c) if brg(p, c) <= T['rru_match'] and abs(mid(p) - mid(c)) <= T['rru_match_z'] else None, rru)
+    dist = lambda p, c: ((p['center'][0] - c['center'][0]) ** 2 + (p['center'][1] - c['center'][1]) ** 2) ** .5
+    def cabinet(p, c, ref):
+        if dist(p, c) > T['cabinet_move']:
+            ch = _change('cabinet.center', 'moved', ref, p['center'], c['center'], 'm', T['cabinet_move'])  # positions: the delta is the distance
+            ch.update(kind='changed', delta=round(dist(p, c), 3)); out.append(ch)
+        for k, name in enumerate(('width', 'length', 'height')): _scalar(out, f'cabinet.{name}', ref, p['size'][k], c['size'][k], T['cabinet_side'])
+    _matched(out, 'cabinet', 'cabinets', prev.get('cabinets') or [], cur.get('cabinets') or [], lambda p, c: dist(p, c) if dist(p, c) <= T['cabinet_match'] else None, cabinet)
 
 
 def _antennas(out, prev, cur):
