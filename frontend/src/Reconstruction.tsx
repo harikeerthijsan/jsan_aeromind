@@ -7,6 +7,7 @@ import ViewToolbar,{ColourMode,ViewMode} from './ViewToolbar';
 import * as THREE from 'three';import {PLYLoader} from 'three/examples/jsm/loaders/PLYLoader.js';
 import {Box,Play,AlertTriangle,Download,Camera,Image as ImageIcon,Film,CheckCircle2,Layers,Maximize,Minimize,X} from 'lucide-react';
 import {API,request,Inspection,Job,Media,RegistrationCandidate,StructureView,getAuthToken} from './api';
+import {fetchChunked} from './chunked';
 
 // 3D models built by COLMAP photogrammetry (backend app/reconstruct.py)
 type ReconInfo={status:string;colmap:string|null;colmap_path_env:string|null;video_stride:number;max_images:number;dense_max_size:number};
@@ -27,11 +28,15 @@ const fmt=(n?:number|null)=>n==null?'—':n.toLocaleString();
 const running=(j:Job)=>['queued','running'].includes(j.status);
 
 /** 3D files need the signed-in user too: send the token header and, across ports in local dev, the session cookie. */
-function authLoader<L extends THREE.Loader>(l:L):L{l.setWithCredentials(true);const t=getAuthToken();if(t)l.setRequestHeader({Authorization:`Bearer ${t}`});return l}
+/** A PLY file (point cloud or mesh), downloaded in short retried pieces (chunked.ts): one long download of 20-30 MB is cut
+  off over a slow link. progress: share loaded; retry() starts again after a failure. */
 export function usePly(url?:string){
- const [geo,setGeo]=useState<THREE.BufferGeometry|null>(null),[err,setErr]=useState('');
- useEffect(()=>{setGeo(null);setErr('');if(!url)return;let live=true;authLoader(new PLYLoader()).load(API+url,g=>{if(live)setGeo(g)},undefined,e=>live&&setErr(String((e as Error)?.message||e)));return()=>{live=false}},[url]);
- return {geo,err};
+ const [geo,setGeo]=useState<THREE.BufferGeometry|null>(null),[err,setErr]=useState(''),[progress,setProgress]=useState(0),[attempt,setAttempt]=useState(0);
+ useEffect(()=>{setGeo(null);setErr('');setProgress(0);if(!url)return;const ctl=new AbortController();let last=0;
+  fetchChunked(API+url,p=>{if(p-last>=.02||p===1){last=p;setProgress(p)}},ctl.signal).then(buf=>{if(!ctl.signal.aborted)setGeo(new PLYLoader().parse(buf))})
+   .catch(e=>{if(!ctl.signal.aborted)setErr(String((e as Error)?.message||e))});
+  return()=>ctl.abort()},[url,attempt]);
+ return {geo,err,progress,retry:()=>setAttempt(a=>a+1)};
 }
 function Cameras({url,selected,onPick}:{url?:string;selected?:string|null;onPick:(cam:Cam)=>void}){
  const [cams,setCams]=useState<Cam[]>([]);
@@ -214,7 +219,7 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
   load();return()=>{live=false;clearTimeout(timer)}},[model.id]);
  const q=model.quality as Model3D['quality']&{transform?:number[][];pointcloud?:{origin?:number[]}};
  const full=isCloud&&ready.length>0&&!preview&&!measurementMode&&editingMarker==null&&!structures&&!!q.transform&&!!q.pointcloud?.origin;
- const useMesh=mode==='mesh'&&!!model.urls.web_mesh;const {geo,err}=usePly(full?undefined:useMesh?model.urls.web_mesh:model.urls.web_points);
+ const useMesh=mode==='mesh'&&!!model.urls.web_mesh;const {geo,err,progress,retry}=usePly(full?undefined:useMesh?model.urls.web_mesh:model.urls.web_points);
  const [selectedCam,setSelectedCam]=useState<Cam|null>(null);
  const obj=useMemo(()=>{if(!geo)return null;const colors=!!geo.getAttribute('color');
   if(useMesh){geo.computeVertexNormals();return new THREE.Mesh(geo,new THREE.MeshStandardMaterial({vertexColors:colors,color:colors?'#ffffff':'#c8d3de',side:THREE.DoubleSide,roughness:.9}))}
@@ -253,7 +258,7 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
   :converting?<span>Preparing the full LiDAR view ({converting.copc_status})…</span>:<span title={failed?.copc_error||''}>Full LiDAR view could not be prepared</span>}</div>;
  if(full)return <div style={{position:'relative',width:'100%',height:'100%'}}>{lidarBar}
   <PotreeView clouds={ready} transform={q.transform!} origin={q.pointcloud!.origin!} view={q.view} markers={markers} selected={selectedMarker} colorOf={classColor} onPick={onMarkerPick}/></div>;
- return <div style={{position:'relative',width:'100%',height:'100%'}}>{lidarBar}<div ref={label} className="three-label floating-label">{sel&&<><strong>{sel.class_name.replaceAll('_',' ')}</strong><br/><small>Estimated · {sel.media_count} images · {Math.round(sel.confidence*100)}%</small></>}</div>{err&&<div className="recon-msg">Could not load the model: {err}</div>}{!geo&&!err&&<div className="recon-msg">Loading 3D model…</div>}
+ return <div style={{position:'relative',width:'100%',height:'100%'}}>{lidarBar}<div ref={label} className="three-label floating-label">{sel&&<><strong>{sel.class_name.replaceAll('_',' ')}</strong><br/><small>Estimated · {sel.media_count} images · {Math.round(sel.confidence*100)}%</small></>}</div>{err&&<div className="recon-msg">Could not load the model: {err} <button className="text-btn" onClick={retry}>Retry</button></div>}{!geo&&!err&&<div className="recon-msg">Loading 3D model…{progress>0&&progress<1?` ${Math.round(progress*100)}%`:''}</div>}
   {selectedCam&&<div className="camera-preview"><div className="camera-preview-head"><span><Camera size={14}/><b>Drone capture</b></span><button type="button" onClick={()=>setSelectedCam(null)} title="Close image preview"><X size={15}/></button></div><img src={cameraImage} alt={`Drone capture ${selectedCam.name}`}/><div className="camera-preview-meta"><span>{selectedCam.name.split('/').pop()}</span><small>Captured from the selected yellow camera point</small></div></div>}
   {ctxObj&&<div className="trees-toggle" style={{position:'absolute',right:12,bottom:12,zIndex:5,display:'flex',alignItems:'center',gap:4,padding:'4px 6px',borderRadius:8,background:'rgba(15,31,49,.85)',border:'1px solid #2d5878',color:'#cfe0ee',fontSize:11}}>
    <span style={{marginRight:2}}>Trees</span>{TREES.map(([v,l])=><button key={v} type="button" onClick={()=>setTrees(v)} style={{padding:'3px 8px',borderRadius:6,border:'1px solid '+(trees===v?'#5fa8e6':'transparent'),background:trees===v?'#1d4a73':'transparent',color:'inherit',fontSize:11,cursor:'pointer'}}>{l}</button>)}</div>}

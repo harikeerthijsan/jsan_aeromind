@@ -93,7 +93,8 @@ async def lifespan(app):
     yield
 
 app=FastAPI(title='AeroMind API',version='0.1.0',lifespan=lifespan)
-app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'],allow_credentials=True)  # credentials: the session cookie in local dev (separate ports)
+app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'],allow_credentials=True,
+                   expose_headers=['Content-Range'])  # credentials: the session cookie in local dev (separate ports); Content-Range: chunked downloads (chunked.ts)
 @app.middleware('http')
 async def no_sniff(request,call_next):
     r=await call_next(request);r.headers['X-Content-Type-Options']='nosniff';return r  # browsers must not reinterpret uploads as HTML
