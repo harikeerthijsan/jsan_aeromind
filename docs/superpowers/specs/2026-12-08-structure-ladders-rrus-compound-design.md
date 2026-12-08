@@ -1,6 +1,13 @@
 # Ladders, RRUs, cabinets and compound fences in structure CAD models — design
 
-Date: 2026-12-08 · Status: approved in conversation, awaiting written-spec review
+Date: 2026-12-08 · Status: approved 2026-12-08; **amended the same day: compound fences dropped** (see below)
+
+> **Amendment (2026-12-08): no fences in this version.** On TWR-001 the compound fences are seen from the drone mostly as
+> their top rail, and trees hide whole sides of pole A's and pole C's compounds; shrubs in shadow are as grey as the
+> metal. Closed four-sided outlines, visible straight runs (option chosen first), a thin-cell line search, a Hough search
+> on the occupancy image, the cleared compound interior and projections along the compound's axes all failed on the real
+> cloud. The user decided to leave fences out. Everything below about `fence`, its members, its change rule and its
+> photo confirmation is out of scope; the work in progress is kept outside the repo. Ladders, RRUs and cabinets stand.
 Extends: `2026-12-07-structure-cad-change-tracking-design.md` (referred to below as "the structure spec").
 
 ## 1. Purpose

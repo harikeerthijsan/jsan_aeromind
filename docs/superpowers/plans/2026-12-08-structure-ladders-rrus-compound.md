@@ -61,7 +61,7 @@ Files: `backend/tests.py`.
    between the mast and the antennas' distance that pass the rule are RRUs too.
 3. Pass, commit "Structure fitter: RRUs".
 
-### Task 4 · Compound fence
+### Task 4 · Compound fence — DROPPED 2026-12-08 (not found reliably on TWR-001; the user chose to leave it out)
 
 1. Tests:
    - `test_structure_fit_compound_fence`: square fence 6 m side turned 30°, 2.4 m tall, one gap (side 1, 1.0–2.5 m)
