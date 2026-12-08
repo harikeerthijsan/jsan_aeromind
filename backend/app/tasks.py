@@ -380,6 +380,11 @@ def convert_pointcloud(payload, progress):
 
 def scale_of(work, photo_keys):
     """Metres per viewer unit of a built model: its cameras (web/cameras.json) fitted to the photos' GPS positions."""
+    from . import scale
+    return scale.estimate(*_cams_positions(work, photo_keys))
+
+def _cams_positions(work, photo_keys):
+    """A built model's cameras (web/cameras.json, viewer units) and the GPS positions of their photos and video frames."""
     import json
     from . import scale
     cams = json.loads(storage.fetch(Path(work) / 'web' / 'cameras.json').read_text())
@@ -388,12 +393,21 @@ def scale_of(work, photo_keys):
     positions = {n: scale.read_position(storage.read_head(ROOT / k)) for n, k in names.items() if any(c['name'] == n for c in cams)}  # metadata only: no photo download
     tele = storage.fetch(Path(work) / 'positions.json')  # video frames: positions from the video's telemetry (reconstruct.prepare_images)
     if tele.is_file(): positions.update(json.loads(tele.read_text()))
-    return scale.estimate(cams, positions)
+    return cams, positions
 
 def model_scale(payload, progress=None):
     """payload: {'work', 'photos': [keys in build order]} -> scale dict (see app/scale.py)"""
     try: return scale_of(reconstruct.RECON_DIR / payload['work'], payload['photos'])
     except (ValueError, FileNotFoundError) as e: raise HTTPException(422, f'Cannot detect the scale: {e}')
+
+def model_georef(payload, progress=None):
+    """payload: {'work', 'photos': [keys in build order], 'crs': the site's LiDAR CRS | None} -> {'scale', 'georef'}: a photo
+    model's metres per unit and its place on the map, both from its cameras fitted to the photos' GPS / RTK positions."""
+    from . import scale
+    try:
+        cams, positions = _cams_positions(reconstruct.RECON_DIR / payload['work'], payload['photos'])
+        return {'scale': scale.estimate(cams, positions), 'georef': scale.georef(cams, positions, payload.get('crs'))}
+    except (ValueError, FileNotFoundError) as e: raise HTTPException(422, f'Cannot detect the scale and map position: {e}')
 
 # ---------- vision-model suggestions ----------
 def vendor_suggestion(payload, progress=None):
@@ -460,4 +474,5 @@ def plain(v):
     return v.tolist() if hasattr(v, 'tolist') else v
 
 COMPUTE = {'run_detection': detect, 'run_reconstruction': reconstruct_model, 'run_pointcloud_model': pointcloud_model, 'convert_pointcloud': convert_pointcloud, 'model_scale': model_scale, 'vendor_suggestion': vendor_suggestion,
-           'condition_assessment': condition_assessment, 'register_assets': register_assets, 'fit_structures': fit_structures}
+           'condition_assessment': condition_assessment, 'register_assets': register_assets, 'fit_structures': fit_structures,
+           'model_georef': model_georef}

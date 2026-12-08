@@ -2331,3 +2331,44 @@ def test_model_structures_photo_confirmation():
         m = db.get(Model3D, mid); m.quality = {k: v for k, v in m.quality.items() if k != 'transform'}; db.commit()
         p = client.get(f'/api/v1/models/{mid}/structures').json()['structures'][0]['fit']['params']
         assert p['rrus'][0]['type']['source'] == 'shape'
+
+# ---------- Generate CAD from any point cloud: scale and map placement of photo models ----------
+def test_scale_estimate_keeps_rotation_and_translation():
+    import math, numpy as np
+    from app import scale
+    cams, pos = _synthetic_flight()
+    s = scale.estimate(cams, {c['name']: p for c, p in zip(cams, pos)})
+    lat0, lon0 = s['ref']['lat'], s['ref']['lon']; k = math.cos(math.radians(lat0))
+    enu = np.array([[math.radians(p['lon'] - lon0) * 6378137.0 * k, math.radians(p['lat'] - lat0) * 6378137.0, p['alt']] for p in pos])
+    got = s['m_per_unit'] * np.asarray([c['center'] for c in cams]) @ np.asarray(s['rotation']).T + s['translation']
+    assert np.abs(got - enu).max() < .05 and s['residual_rms_m'] < .02
+
+def test_scale_georef_places_cameras_in_the_site_crs(monkeypatch):
+    np = pytest.importorskip('numpy'); pytest.importorskip('pyproj')
+    from pyproj import CRS, Transformer
+    from app import scale, photo_pose
+    monkeypatch.setattr(photo_pose, 'grid_transformer', lambda crs: Transformer.from_crs('EPSG:4979', crs, always_xy=True))  # no grid download in tests
+    cams, pos = _synthetic_flight(); bng = 'OSGB36 / British National Grid + ODN height'
+    g = scale.georef(cams, {c['name']: p for c, p in zip(cams, pos)}, bng)
+    t = Transformer.from_crs('EPSG:4979', CRS.from_user_input(bng), always_xy=True)
+    want = np.array([t.transform(p['lon'], p['lat'], p['alt']) for p in pos]); M = np.asarray(g['matrix'])
+    got = (M @ np.c_[[c['center'] for c in cams], np.ones(len(cams))].T).T[:, :3]
+    assert np.abs(got - want).max() < .05 and g['usable'] and g['crs'] == bng and g['rtk'] and g['cameras'] == 12
+    rng = np.random.default_rng(4); noisy = [{**p, 'lat': p['lat'] + rng.normal(0, 3e-5), 'lon': p['lon'] + rng.normal(0, 3e-5)} for p in pos]  # ~3 m GPS
+    g = scale.georef(cams, {c['name']: p for c, p in zip(cams, noisy)}, bng)
+    assert not g['usable'] and 'too uncertain' in g['note']
+    assert scale.georef(cams, {c['name']: p for c, p in zip(cams, pos)})['crs'].startswith('WGS 84 / UTM zone 30N')  # no site CRS: UTM
+
+def test_model_georef_task(monkeypatch):
+    pytest.importorskip('pyproj')
+    from fastapi import HTTPException
+    from pyproj import Transformer
+    from app import tasks, photo_pose
+    monkeypatch.setattr(photo_pose, 'grid_transformer', lambda crs: Transformer.from_crs('EPSG:4979', crs, always_xy=True))
+    cams, pos = _synthetic_flight()
+    monkeypatch.setattr(tasks, '_cams_positions', lambda work, keys: (cams, {c['name']: p for c, p in zip(cams, pos)}))
+    out = tasks.COMPUTE['model_georef']({'work': '4_7', 'photos': [], 'crs': 'OSGB36 / British National Grid + ODN height'})
+    assert abs(out['scale']['m_per_unit'] - 7.5) < .01 and out['georef']['usable']
+    monkeypatch.setattr(tasks, '_cams_positions', lambda work, keys: (cams[:2], {}))
+    with pytest.raises(HTTPException) as e: tasks.model_georef({'work': '4_7', 'photos': [], 'crs': None})
+    assert e.value.status_code == 422 and 'GPS position' in e.value.detail
