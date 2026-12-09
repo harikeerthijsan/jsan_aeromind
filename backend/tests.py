@@ -2701,7 +2701,7 @@ def test_generate_cad_stores_lattice_fits_and_the_scene(monkeypatch):
                                                          status='needs_review', evidence_count=n, media_count=2, point_count=40, spread=.1))
         at([-4.1, 3.1, -.4], 'cabinets', 5); at([.8, 1.3, 23.8], 'sector_antenna', 9); db.commit()
         assert client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'lattice'}).status_code == 202
-        assert db.scalars(select(Structure).where(Structure.site_id == site_id)).one().kind == 'lattice'
+        S = db.scalars(select(Structure).where(Structure.site_id == site_id)).one(); assert S.kind == 'lattice' and S.label == 'Tower A'
         v = client.get(f'/api/v1/models/{m}/structures').json()
         assert v['scene']['version'] == 'generic-1' and v['scene']['members'][0]['class'] == 'cabinets' and v['scene']['members'][0]['detections'] == 5
         e = v['structures'][0]['fit']['params']['equipment'][0]; assert e['class'] == 'sector_antenna' and e['type'] == {'source': 'photos', 'detections': 9}

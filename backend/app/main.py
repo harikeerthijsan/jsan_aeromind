@@ -1298,7 +1298,7 @@ def _fit_prepare(db,model_id):
     seeds=[[s['x']-origin[0],s['y']-origin[1]] for s in ((pc.get('cameras') or {}).get('structures') or [])]  # where the photos look
     _fit_state(db,m,'running')
     return {'cloud':cloud,'seeds':seeds or None,'tower_type':_tower_type(db,m)}
-def _structure_label(n):return 'Pole '+(chr(65+n) if n<26 else str(n+1))
+def _structure_label(n,kind='monopole'):return ('Tower ' if kind=='lattice' else 'Pole ')+(chr(65+n) if n<26 else str(n+1))
 def _fit_apply(db,result,model_id):
     """Each fitted structure becomes a fit of a known structure at the site (nearest within STRUCTURE_MATCH_M, one each, same
     coordinate system) or a new one, labelled west to east. Structures not seen in this survey are left alone (not retired).
@@ -1317,7 +1317,7 @@ def _fit_apply(db,result,model_id):
         if d<=STRUCTURE_MATCH_M and i not in match and sid not in taken:match[i]=sid;taken.add(sid)
     n=(db.scalar(select(func.count()).select_from(Structure).where(Structure.site_id==ins.site_id,site_scope)) or 0) if on_map else len(known)
     for i in sorted((i for i in range(len(found)) if i not in match),key=lambda i:E[i][0]):  # new ones, west to east
-        r=found[i];s=Structure(site_id=ins.site_id,label=_structure_label(n)+('' if on_map else ' (this model)'),kind=r.get('kind') or 'monopole',
+        r=found[i];s=Structure(site_id=ins.site_id,label=_structure_label(n,r.get('kind'))+('' if on_map else ' (this model)'),kind=r.get('kind') or 'monopole',
                                easting=E[i][0],northing=E[i][1],crs=crs,ground_z=o[2]+r['ground_z'],scope=None if on_map else 'model')
         db.add(s);db.flush();match[i]=s.id;n+=1
     db.execute(delete(StructureFit).where(StructureFit.model_id==model_id))  # a refit replaces this model's fits
