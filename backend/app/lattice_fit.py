@@ -279,7 +279,7 @@ def fit_one(all_points, P, xy, noisy=False):
     base = c0
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'lattice',
             'status': 'partial' if legs_seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
-            'geometry': _members(params, c0, ground, leg_at, edges, n, gaps)}
+            'geometry': _members(params, c0, slope, ground, leg_at, edges, n, gaps)}
 
 
 def _face_points(Q, H, leg_at, n, k):
@@ -313,15 +313,15 @@ def _panels(Q, H, leg_at, n, legs_top):
     out = []
     for z0, z1 in zip(hs[:-1], hs[1:]):
         if z1 - z0 < .5: continue
-        votes, seen = [], 0
-        for f, h in faces:
+        votes, seen, missing = [], 0, []
+        for fi, (f, h) in enumerate(faces):
             t = (h - z0) / (z1 - z0); m = (t > .12) & (t < .88)
-            if m.sum() < FACE_MIN_POINTS: continue
+            if m.sum() < FACE_MIN_POINTS: missing.append(fi); continue
             seen += 1; ff, tt = f[m], t[m]; near = lambda g: float((np.abs(ff - g) < PATTERN_TOL).mean())
             d1, d2, k1, k2 = near(tt), near(1 - tt), near(np.abs(2 * tt - 1)), near(1 - np.abs(2 * tt - 1))
             score = {'X': d1 + d2 if min(d1, d2) >= PATTERN_MIN / 2 else 0, 'diagonal': max(d1, d2) if min(d1, d2) < PATTERN_MIN / 2 else 0, 'K': max(k1, k2)}
             best = max(score, key=score.get); votes.append(best if score[best] >= PATTERN_MIN else 'unknown')
-        out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'faces_seen': seen, 'assumed': seen < n,  # an unseen face: like the seen ones
+        out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'faces_seen': seen, 'assumed': seen < n, 'faces_missing': missing,  # an unseen face: like the seen ones
                     'pattern': max(set(votes), key=lambda v: (votes.count(v), v != 'unknown')) if votes else None})
     for i, x in enumerate(out):  # a panel no face of which shows: the pattern of its neighbours
         if x['pattern'] is None: x['pattern'] = next((y['pattern'] for y in out[i - 1::-1] + out[i + 1:] if y['pattern']), 'unknown') if i else next((y['pattern'] for y in out[1:] if y['pattern']), 'unknown')
@@ -386,9 +386,11 @@ def _gaps(zs, x, legs_top):
     return [(float(a), float(min(b, legs_top))) for a, b in out if b - a >= GAP_MIN_M]
 
 
-def _members(params, c0, ground, leg_at, edges, n, gaps=None):
+def _members(params, c0, slope, ground, leg_at, edges, n, gaps=None):
     """CAD members in the cloud's local metres, each naming the params item it draws ('ref'): legs as tubes per section,
-    split where they were not seen (those pieces 'assumed': drawn differently, never compared)."""
+    split where they were not seen; per panel and face a horizontal and the braces of its pattern (lines); platforms as
+    rings; the head as a frame (rings at its bottom and top, posts); equipment as boxes. Parts not seen (a leg's gap, a
+    panel's unseen face) are 'assumed': drawn differently, never compared."""
     G = []
     for k in range(n):
         cuts = sorted({*edges, *(z for g in (gaps or [[]] * n)[k] for z in g)})
@@ -397,4 +399,26 @@ def _members(params, c0, ground, leg_at, edges, n, gaps=None):
             p0, p1 = leg_at(k, s0), leg_at(k, s1); hid = any(a <= s0 + 1e-6 and s1 <= b + 1e-6 for a, b in (gaps or [[]] * n)[k])
             G.append({'type': 'frustum', 'ref': f'leg_lines[{k}]', 'p0': [round(float(p0[0]), 4), round(float(p0[1]), 4), round(ground + s0, 4)],
                       'p1': [round(float(p1[0]), 4), round(float(p1[1]), 4), round(ground + s1, 4)], 'r0': .06, 'r1': .06, **({'assumed': True} if hid else {})})
+    pt = lambda k, h: [round(float(v), 4) for v in (*leg_at(k % n, h), ground + h)]
+    for i, x in enumerate(params['panels']):
+        z0, z1 = x['z0'], x['z1']; zm = (z0 + z1) / 2
+        for a in range(n):
+            b = a + 1; lines = [[pt(a, z0), pt(b, z0)]]
+            if x['pattern'] == 'X': lines += [[pt(a, z0), pt(b, z1)], [pt(b, z0), pt(a, z1)]]
+            elif x['pattern'] == 'diagonal': lines.append([pt(a, z0), pt(b, z1)])
+            elif x['pattern'] == 'K': lines += [[pt(a, zm), pt(b, z0)], [pt(a, zm), pt(b, z1)]]
+            for L in lines: G.append({'type': 'polyline', 'ref': f'panels[{i}]', 'points': L, **({'assumed': True} if a in x.get('faces_missing', []) else {})})
+    ax = lambda h: [round(float(v), 4) for v in (*(c0 + slope * h), ground + h)]
+    for i, x in enumerate(params['platforms']):
+        R = float(np.mean([np.linalg.norm(leg_at(k, x['z']) - (c0 + slope * x['z'])) for k in range(n)]))
+        G.append({'type': 'ring', 'ref': f'platforms[{i}]', 'c': ax(x['z']), 'axis': [round(float(slope[0]), 5), round(float(slope[1]), 5), 1.0], 'r': round(R + x['width'] / 2, 3), 'h': .05})
+    H = params['head']
+    if H:
+        Rh = H['width'] / 2; corner = lambda k, h: [round(float(v), 4) for v in (*(c0 + slope * h + Rh * np.array([np.sin(np.radians(params['leg_lines'][k]['bearing'])), np.cos(np.radians(params['leg_lines'][k]['bearing']))])), ground + h)]
+        for h in (H['z0'], H['z1']): G.append({'type': 'polyline', 'ref': 'head', 'points': [corner(k % n, h) for k in range(n + 1)]})
+        for k in range(n): G.append({'type': 'polyline', 'ref': 'head', 'points': [corner(k, H['z0']), corner(k, H['z1'])]})
+    for i, e in enumerate(params['equipment']):
+        h = (e['z0'] + e['z1']) / 2; u = np.array([np.sin(np.radians(e['bearing'])), np.cos(np.radians(e['bearing']))]); c = c0 + slope * h + e['distance'] * u
+        G.append({'type': 'box', 'ref': f'equipment[{i}]', 'center': [round(float(c[0]), 4), round(float(c[1]), 4), round(ground + h, 4)], 'bearing': e['bearing'],
+                  'size': [max(e['size'][0], .05), max(e['size'][1], .05), round(e['z1'] - e['z0'], 3)]})
     return G

@@ -2609,3 +2609,14 @@ def test_lattice_fit_assumed_parts_and_non_lattice():
     pan = min(p['panels'], key=lambda x: abs(x['z0'] - 5.3)); assert pan['faces_seen'] == 2 and pan['assumed'] and pan['pattern'] == 'X'
     r = lf.fit(*_pole_cloud(np.random.default_rng(91)), seeds=[(0, 0)])[0]
     assert r['status'] == 'failed' and 'not a lattice tower' in r['note']
+
+def test_lattice_fit_members():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    cloud = _lattice_tower(np.random.default_rng(95), platform=(16.0, .6), head=(24.0, 27.0, 2.0), antennas=[(30, 24.5, 26.5)], hide=[('face', 1, 5.4, 7.6)])
+    r = lf.fit(*cloud, seeds=[(0, 0)])[0]; p, G = r['params'], r['geometry']; refs = {g['ref'] for g in G}
+    assert {f'leg_lines[{k}]' for k in range(3)} | {f'panels[{i}]' for i in range(len(p['panels']))} | {'platforms[0]', 'head', 'equipment[0]'} <= refs
+    pan = min(range(len(p['panels'])), key=lambda i: abs(p['panels'][i]['z0'] - 5.3))
+    mem = [g for g in G if g['ref'] == f'panels[{pan}]']; assert any(g.get('assumed') for g in mem) and any(not g.get('assumed') for g in mem)
+    assert next(g for g in G if g['ref'] == 'platforms[0]')['type'] == 'ring' and next(g for g in G if g['ref'] == 'equipment[0]')['type'] == 'box'
+    again = lf.fit(*cloud, seeds=[(0, 0)])[0]; assert again['params'] == p and again['geometry'] == G
