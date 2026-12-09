@@ -25,3 +25,5 @@ table.structure-changes td:first-child i{display:inline-block;width:8px;height:8
 .cad-sources{display:flex;flex-direction:column;gap:6px;margin:10px 0 2px;padding:9px 10px;border-radius:8px;background:#eef5fb;font-size:10.5px;color:#1e5f91}
 .cad-source{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:7px 9px;border:1px solid #b9d3e8;border-radius:7px;background:#fff;color:#16324a;font-size:11px;font-weight:700;text-align:left;cursor:pointer}
 .cad-source:hover{border-color:#5fa8e6}.cad-source small{color:#6e8394;font-weight:500}.cad-sources .btn{align-self:flex-start;padding:5px 9px;font-size:10px}
+.cad-tower-type{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:700}.cad-tower-type select{flex:1;padding:4px 6px;border:1px solid #b9d3e8;border-radius:6px;font-size:11px}
+.structure-other-shapes{margin-top:8px;font-size:10.5px}.structure-other-shapes summary{cursor:pointer;font-weight:700}.structure-other-shapes div{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}

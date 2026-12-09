@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {AlertTriangle,ChevronDown,Download,RadioTower,Wand2,X} from 'lucide-react';
-import {cadSources,downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,ModelStructures,PhotoType,CadSource} from './api';
+import {cadSources,downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,StructureParams,ModelStructures,PhotoType,CadSource,TowerType} from './api';
 import type {Model3D} from './Reconstruction';
 import {CAD_COLOURS} from './StructureLayer';
 
@@ -16,8 +16,8 @@ export function useStructures(model:Model3D|undefined){
   const load=()=>modelStructures(model.id).then(d=>{if(!live)return;setData(d);if(WORKING.includes(d.state?.state||''))timer=window.setTimeout(load,10000)})
    .catch(e=>live&&setError(String((e as Error).message||e)));
   load();return()=>{live=false;clearTimeout(timer)}},[model?.id,kick]);
- async function generate(modelId:number){setError('');
-  try{await refitStructures(modelId);if(modelId===model?.id)setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
+ async function generate(modelId:number,towerType?:TowerType){setError('');
+  try{await refitStructures(modelId,towerType);if(modelId===model?.id)setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
  return {lidar,data,error,generate,reload:()=>setKick(k=>k+1)};
 }
 export type StructuresState=ReturnType<typeof useStructures>;
@@ -31,8 +31,10 @@ const ITEM:Record<string,string>={height:'Height','shaft.d_base':'Shaft Ø at ba
  shroud:'Shroud','shroud.z0':'Shroud bottom','shroud.z1':'Shroud top','shroud.d':'Shroud Ø',collar:'Collar',attachment:'Equipment / bracket',run:'Pegs or cable',structure:'Structure',
  antenna:'Antenna','antenna.bearing':'Antenna position','antenna.z0':'Antenna bottom','antenna.z1':'Antenna top',
  ladder:'Ladder','ladder.z0':'Ladder bottom','ladder.z1':'Ladder top',rru:'RRU','rru.bearing':'RRU position','rru.z0':'RRU bottom','rru.z1':'RRU top',
- cabinet:'Cabinet','cabinet.center':'Cabinet position','cabinet.width':'Cabinet width','cabinet.length':'Cabinet length','cabinet.height':'Cabinet height'};
-export const changeCount=(v:StructureView)=>v.changes.filter(c=>c.kind!=='not_comparable').length;
+ cabinet:'Cabinet','cabinet.center':'Cabinet position','cabinet.width':'Cabinet width','cabinet.length':'Cabinet length','cabinet.height':'Cabinet height',
+ face_width:'Face width',platform:'Platform',equipment:'Equipment','equipment.bearing':'Equipment position','equipment.z0':'Equipment bottom','equipment.z1':'Equipment top','panel.pattern':'Bracing pattern'};
+const TOWER:Record<TowerType,string>={monopole:'Monopole',lattice:'Lattice tower',other:'Other (generic shapes only)'};
+export const changeCount=(v:StructureView)=>v.changes.filter(c=>c.kind!=='not_comparable'&&c.kind!=='check').length;  // a check is listed, not a change
 
 function part(c:StructureChange,v:unknown){  // an added or removed part, described by where it is
  if(Array.isArray(v))return `${v[0].toFixed(1)} m E, ${v[1].toFixed(1)} m N of the pole`;  // a cabinet's position
@@ -59,18 +61,18 @@ function threshold(c:StructureChange){
 /** Confirmed by the photos (their detections placed in 3D on this model), or known only from the shape in the scan. */
 const Seen=({t}:{t?:PhotoType})=>!t?null:t.source==='photos'?<span className="badge good structure-seen" title="The inspection's photo detections of this class sit on it">✓ photos ({t.detections})</span>
  :<span className="badge structure-seen" title="Recognised from its shape in the scan; no photo detection confirms it yet">shape only</span>;
-const kindColour=(k:string)=>k==='changed'?CAD_COLOURS.changed:k==='added'?CAD_COLOURS.added:k==='removed'?CAD_COLOURS.removed:'#7b8d9b';
+const kindColour=(k:string)=>k==='check'?'#8b5cf6':k==='changed'?CAD_COLOURS.changed:k==='added'?CAD_COLOURS.added:k==='removed'?CAD_COLOURS.removed:'#7b8d9b';
 
 export function StructureList({st,site,model,selected,onSelect,onModel,readOnly}:{st:StructuresState;site:Site|null;model:Model3D|undefined;selected:number|null;onSelect:(id:number)=>void;onModel:(id:number)=>void;readOnly:boolean}){
  const d=st.data,state=d?.state?.state,views=d?.structures||[];
- const [choices,setChoices]=useState<CadSource[]|null>(null),[note,setNote]=useState(''),[asking,setAsking]=useState(false);
+ const [choices,setChoices]=useState<CadSource[]|null>(null),[note,setNote]=useState(''),[asking,setAsking]=useState(false),[towerType,setTowerType]=useState<TowerType>('monopole');
  useEffect(()=>{setChoices(null);setNote('')},[model?.inspection_id]);
  async function generate(){if(!model)return;setAsking(true);setNote('');setChoices(null);
   try{const rows=await cadSources(model.inspection_id),ready=rows.filter(r=>r.ready);
    if(!ready.length)setNote(rows[0]?.note?`The photo model is not ready: ${rows[0].note}.`:'No point cloud yet: upload a LAS file, or build the photo model with Dense.');
-   else if(ready.length===1)start(ready[0]);else setChoices(ready)}
+   else{setTowerType(ready[0].tower_type);setChoices(ready)}}  // always asked: the tower type (and which cloud, when there are two)
   catch(e){setNote(String((e as Error).message||e))}finally{setAsking(false)}}
- function start(c:CadSource){setChoices(null);if(c.model_id!==model?.id)onModel(c.model_id);st.generate(c.model_id)}
+ function start(c:CadSource){setChoices(null);if(c.model_id!==model?.id)onModel(c.model_id);st.generate(c.model_id,towerType)}
  return <details className="twin-explorer-section twin-structures-section" open>
   <summary><span>Structures</span><b>{views.length}</b><ChevronDown size={14}/></summary>
   <div className="twin-section-body">
@@ -80,7 +82,8 @@ export function StructureList({st,site,model,selected,onSelect,onModel,readOnly}
    {state==='running'&&<div className="twin-placing"><span className="twin-spinner"/>Fitting the structures…<small>A few minutes for a large survey</small></div>}
    {state==='failed'&&<div className="det-error">Fitting failed: {d?.state?.error}</div>}
    {!state&&d&&<div className="twin-placing idle">No CAD for this model yet.</div>}
-   {choices&&<div className="cad-sources"><b>Generate CAD from which point cloud?</b>{choices.map(c=><button key={c.model_id} className="cad-source" onClick={()=>start(c)}>
+   {choices&&<div className="cad-sources"><b>Generate CAD</b><label className="cad-tower-type">Tower type<select value={towerType} onChange={e=>setTowerType(e.target.value as TowerType)}>{(Object.keys(TOWER) as TowerType[]).map(t=><option key={t} value={t}>{TOWER[t]}</option>)}</select></label>
+    <small>{choices.length>1?'From which point cloud?':'Point cloud:'}</small>{choices.map(c=><button key={c.model_id} className="cad-source" onClick={()=>start(c)}>
      <span>{c.label}</span><small>{c.points?`${(c.points/1e6).toFixed(1)} M points · `:''}{c.metric?'in metres':'scale will be detected'} · {c.on_map?'on the map':c.source==='photos'&&c.note?.startsWith('scale and map')?'map position will be detected':'this model only'}</small></button>)}
     <button className="btn outline" onClick={()=>setChoices(null)}>Cancel</button></div>}
    {note&&<div className="twin-placing idle">{note}</div>}
@@ -91,6 +94,7 @@ export function StructureList({st,site,model,selected,onSelect,onModel,readOnly}
      <i className={'dot '+(v.fit.status==='ok'?'good':v.fit.status==='partial'?'fair':'poor')}/>
      <div><b>{v.structure.label}</b><small>{v.fit.status==='failed'?'not fitted as a monopole':`${v.fit.params.height.toFixed(2)} m · ${statusLabel(v.fit.status).toLowerCase()}`}{v.previous?` · ${n?`${n} change${n===1?'':'s'}`:'no changes'}`:''}</small></div>
      {n>0&&<span className="structure-change-count">{n}</span>}</button>})}
+    {d?.scene&&d.scene.members.length>0&&<OtherShapes scene={d.scene}/>}
     {d?.not_found.map(x=><div key={x.structure.id} className="tree-asset structure-missing"><i className="dot poor"/><div><b>{x.structure.label}</b><small>not found in this survey</small></div></div>)}
    </div>}
    <div className="structure-actions">
@@ -109,11 +113,12 @@ export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:Struc
  const lean=p.lean,changes=view.changes;
  return <>
   <div className="panel-head"><h2>Structure</h2><span className={'badge '+statusBadge(fit.status)}>{statusLabel(fit.status)}</span><button className="structure-close" onClick={onClose} title="Back to the model"><X size={15}/></button></div>
-  <div className="twin-candidate-icon"><RadioTower size={38}/></div><div className="tiny-label">{fit.status==='failed'?'NOT FITTED':'MONOPOLE'} · FITTED FROM LIDAR</div>
+  <div className="twin-candidate-icon"><RadioTower size={38}/></div><div className="tiny-label">{fit.status==='failed'?'NOT FITTED':p.kind==='lattice'?'LATTICE TOWER':'MONOPOLE'} · FITTED FROM {fit.source==='photos'?'PHOTOS':'LIDAR'}</div>
   {readOnly?<h2>{s.label}</h2>:<form className="structure-rename" onSubmit={e=>{e.preventDefault();rename()}}><input value={label} maxLength={80} onChange={e=>setLabel(e.target.value)} aria-label="Structure name"/>{label.trim()!==s.label&&<button className="btn primary" disabled={saving||!label.trim()}>Save</button>}</form>}
   {error&&<p className="det-error">{error}</p>}
   {fit.note&&<div className="notice"><AlertTriangle size={15}/>{fit.note}</div>}
-  {fit.status!=='failed'&&<>
+  {fit.status!=='failed'&&p.kind==='lattice'&&<LatticeValues p={p}/>}
+  {fit.status!=='failed'&&p.kind!=='lattice'&&<>
    <div className="info"><small>Height</small><b>{m2(p.height)}</b></div>
    {p.shaft&&<div className="info"><small>Shaft Ø base → top</small><b>{mm(p.shaft.d_base)} → {mm(p.shaft.d_top)}</b></div>}
    {lean&&<div className="info"><small>Lean</small><b>{lean.mm_per_m.toFixed(1)} mm/m toward {compass(lean.direction_deg)} ({Math.round(lean.direction_deg)}°){lean.uncertain?' · uncertain':''}</b></div>}
@@ -138,8 +143,34 @@ export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:Struc
   {previous&&view.previous_reason&&<p className="muted">{view.previous_reason}</p>}
   {previous&&!changes.length&&<p className="muted">No change beyond what the measurement can tell apart.</p>}
   {changes.length>0&&<table className="structure-changes"><thead><tr><th>Item</th><th>Before</th><th>Now</th><th>Change</th></tr></thead><tbody>
-   {changes.map((c,i)=><tr key={i}><td><i style={{background:kindColour(c.kind)}}/>{ITEM[c.item]||c.item}<small>{c.kind==='not_comparable'?'not comparable: uncertain in a survey':c.kind==='changed'?`counts ${threshold(c)}`:c.kind}</small></td>
+   {changes.map((c,i)=><tr key={i}><td><i style={{background:kindColour(c.kind)}}/>{ITEM[c.item]||c.item}<small>{c.kind==='check'?'check: read from the points, not counted':c.kind==='not_comparable'?'not comparable: uncertain in a survey':c.kind==='changed'?`counts ${threshold(c)}`:c.kind}</small></td>
     <td>{c.kind==='added'||c.kind==='not_comparable'?'—':value(c,c.previous)}</td><td>{c.kind==='removed'||c.kind==='not_comparable'?'—':value(c,c.current)}</td><td>{delta(c)}</td></tr>)}
   </tbody></table>}
  </>;
+}
+
+/** A lattice tower's measured values (app/lattice_fit.py). */
+function LatticeValues({p}:{p:StructureParams}){
+ const S=p.sections||[],P=p.panels||[],E=p.equipment||[],L=p.leg_lines||[],count=(k:string)=>P.filter(x=>x.pattern===k).length;
+ return <>
+  <div className="info"><small>Height</small><b>{m2(p.height)}</b></div>
+  <div className="info"><small>Legs</small><b>{p.legs}{L.some(l=>l.assumed_m>0)?` · ${L.map(l=>`${l.assumed_m.toFixed(1)} m`).join(' / ')} assumed`:''}</b></div>
+  {p.lean&&<div className="info"><small>Lean</small><b>{p.lean.mm_per_m.toFixed(1)} mm/m toward {compass(p.lean.direction_deg)} ({Math.round(p.lean.direction_deg)}°){p.lean.uncertain?' · uncertain':''}</b></div>}
+  {p.twist_deg!=null&&<div className="info"><small>Twist</small><b>{p.twist_deg.toFixed(1)}°</b></div>}
+  {S.map((s,i)=><div key={i} className="info"><small>Section {i+1} · {s.z0.toFixed(1)}–{s.z1.toFixed(1)} m</small><b>face {s.face_w0.toFixed(2)} → {s.face_w1.toFixed(2)} m</b></div>)}
+  <div className="info"><small>Bracing panels</small><b>{P.length?`${P.length} · ${['X','K','diagonal','unknown'].filter(count).map(k=>`${count(k)} ${k}`).join(', ')}${P.some(x=>x.assumed)?` · ${P.filter(x=>x.assumed).length} partly assumed`:''}`:'none found'}</b></div>
+  <div className="info"><small>Platforms</small><b>{p.platforms?.length?p.platforms.map(x=>`${x.z.toFixed(1)} m (${x.shape})`).join(', '):'none'}</b></div>
+  {p.head&&<div className="info"><small>Head</small><b>{p.head.z0.toFixed(1)}–{(p.head.z1??0).toFixed(1)} m{p.head.width?`, ${p.head.width.toFixed(1)} m wide`:''}</b></div>}
+  <div className="info"><small>Equipment</small><b>{E.length||'none'}</b></div>
+  {E.map((e,i)=><div key={i} className="info"><small>{e.class==='unknown'?'Equipment':e.class.replaceAll('_',' ')} {i+1}</small><b>at {Math.round(e.bearing)}° {compass(e.bearing)} · {e.z0.toFixed(1)}–{e.z1.toFixed(1)} m <Seen t={e.type}/></b></div>)}
+  <p className="muted structure-facing-note">Parts drawn dashed were not seen in the scan: legs continued straight through gaps and hidden panel faces given the pattern of the seen ones.</p>
+ </>;
+}
+
+/** The generic layer's shapes round the structures: how many of each, and what the photos say they are. */
+function OtherShapes({scene}:{scene:NonNullable<ModelStructures['scene']>}){
+ const by=new Map<string,number>();for(const m of scene.members){const k=m.class?m.class.replaceAll('_',' '):m.kind;by.set(k,(by.get(k)||0)+1)}
+ return <details className="structure-other-shapes"><summary>Other shapes · {scene.members.length}</summary>
+  <div>{[...by].sort((a,b)=>b[1]-a[1]).map(([k,n])=><span key={k} className="badge">{n} {k}</span>)}</div>
+  <small className="muted">Generic CAD (not compared between surveys); classes from the photo detections on them.</small></details>;
 }

@@ -65,9 +65,12 @@ export async function uploadChunked<T>(inspectionId:number,kind:'media'|'pointcl
   return await request<T>(`/api/v1/chunked-uploads/${s.upload_id}/complete`,{method:'POST'})}
  catch(e){request(`/api/v1/chunked-uploads/${s.upload_id}`,{method:'DELETE'}).catch(()=>{});throw e}}
 // Structures: CAD models of the monopoles fitted in LiDAR models, compared between surveys (backend app/structure_fit.py)
-export type StructureMember={ref:string}&({type:'frustum';p0:number[];p1:number[];r0:number;r1:number}|{type:'ring';c:number[];axis:number[];r:number;h:number}|{type:'box';center:number[];size:number[];bearing:number}|{type:'polyline';points:number[][]});
+export type StructureMember={ref:string;assumed?:boolean}&({type:'frustum';p0:number[];p1:number[];r0:number;r1:number}|{type:'ring';c:number[];axis:number[];r:number;h:number}|{type:'box';center:number[];size:number[];bearing:number}|{type:'polyline';points:number[][]}|{type:'plate';center:number[];size:number[];normal:number[];up:number[]});
 export type StructureParams={height:number;shaft?:{z0:number;z1:number;d_base:number;d_top:number;rms_mm:number;slices:number};lean?:{mm_per_m:number;direction_deg:number;uncertain:boolean};
- shroud?:{z0:number;z1:number|null;d:number}|null;head?:{kind:'antennas'|'shroud';z0:number;z1:number|null;rails?:number[];mast_d?:number|null}|null;
+ shroud?:{z0:number;z1:number|null;d:number}|null;head?:{kind?:'antennas'|'shroud';z0:number;z1:number|null;rails?:number[];mast_d?:number|null;width?:number}|null;
+ kind?:'monopole'|'lattice';legs?:number;twist_deg?:number;leg_lines?:{bearing:number;base:number[];top:number[];assumed_m:number}[];
+ sections?:{z0:number;z1:number;face_w0:number;face_w1:number}[];panels?:{z0:number;z1:number;pattern:string;faces_seen:number;assumed:boolean}[];
+ platforms?:{z:number;shape:string;width:number}[];equipment?:{class:string;bearing:number;z0:number;z1:number;size:number[];distance:number;type?:PhotoType}[];
  antennas?:{bearing:number;distance:number;z0:number;z1:number;width:number;depth:number;facing:'assumed_radial'|'measured';azimuth?:number}[];collars?:{z0:number;z1:number;projection:number}[];attachments?:{kind:string;z0:number;z1:number;bearing0:number;bearing1:number;depth:number}[];
  runs?:{kind:string;bearing:number;z0:number;z1:number;offset:number;spacing?:number}[];coverage?:{usable_slices_pct:number;seen_around_pct:number};
  ladders?:{bearing:number;z0:number;z1:number;width:number;offset:number;rung_pitch:number;type?:PhotoType}[];rrus?:{bearing:number;distance:number;z0:number;z1:number;width:number;depth:number;type?:PhotoType}[];
@@ -75,16 +78,19 @@ export type StructureParams={height:number;shaft?:{z0:number;z1:number;d_base:nu
 /** Whether the inspection's photo detections, placed in 3D on this model, confirm a fitted item (worked out by the API on reading). */
 export type PhotoType={source:'photos'|'shape';detections:number};
 export type Structure={id:number;site_id:number;label:string;kind:string;easting:number;northing:number;crs:string|null;ground_z:number|null;created_at:string;retired_at:string|null};
-export type StructureChange={item:string;kind:'changed'|'added'|'removed'|'not_comparable';ref:string|null;previous_ref?:string;previous:unknown;current:unknown;delta:number|null;unit:string|null;threshold:number|null};
+export type StructureChange={item:string;kind:'changed'|'added'|'removed'|'not_comparable'|'check';at_m?:number;ref:string|null;previous_ref?:string;previous:unknown;current:unknown;delta:number|null;unit:string|null;threshold:number|null};
 export type StructureView={structure:Structure;fit:{id:number;model_id:number;inspection_id:number;fitter_version:string;status:'ok'|'partial'|'failed';note:string|null;params:StructureParams;geometry:StructureMember[];
   source?:'lidar'|'photos';frame?:{to_viewer:number[][]}|null};
  previous:{fit_id:number;inspection_id:number;inspection_label:string;date:string;model_id:number;status:string;params:StructureParams;geometry:StructureMember[]|null}|null;previous_reason:string|null;changes:StructureChange[]};
-export type FitState={state:'preparing'|'needs_scale'|'queued'|'running'|'done'|'failed';at:string;found?:number;error?:string;fitter_version?:string;step?:string};
+export type TowerType='monopole'|'lattice'|'other';
+export type FitState={state:'preparing'|'needs_scale'|'queued'|'running'|'done'|'failed';at:string;found?:number;error?:string;fitter_version?:string;step?:string;tower_type?:TowerType};
 /** A point cloud Generate CAD can use: the inspection's newest LiDAR model and newest photo model (photo models are scaled and placed on the map first). */
-export type CadSource={model_id:number;source:'lidar'|'photos';label:string;points:number|null;metric:boolean;on_map:boolean;ready:boolean;note:string|null;fit:FitState|null};
+export type CadSource={model_id:number;source:'lidar'|'photos';label:string;points:number|null;metric:boolean;on_map:boolean;ready:boolean;note:string|null;fit:FitState|null;tower_type:TowerType};
 export const cadSources=(inspectionId:number)=>request<CadSource[]>(`/api/v1/inspections/${inspectionId}/cad-sources`);
-export type ModelStructures={model_id:number;state:FitState|null;structures:StructureView[];not_found:{structure:Structure;previous:{inspection_id:number;model_id:number;params:StructureParams}}[]};
+/** The generic CAD layer: shapes round the structures no recogniser names (app/cad_generic.py), with the photo class on them when detected. */
+export type CadScene={version:string;source:string|null;frame:{to_viewer:number[][]}|null;members:(StructureMember&{id:string;kind:'tube'|'bar'|'plate'|'box';class?:string;detections?:number})[];stats:{kinds?:Record<string,number>;points?:number}};
+export type ModelStructures={model_id:number;state:FitState|null;structures:StructureView[];scene:CadScene|null;not_found:{structure:Structure;previous:{inspection_id:number;model_id:number;params:StructureParams}}[]};
 export const modelStructures=(modelId:number)=>request<ModelStructures>(`/api/v1/models/${modelId}/structures`);
-export const refitStructures=(modelId:number)=>request<{model_id:number;state:string}>(`/api/v1/models/${modelId}/fit-structures`,{method:'POST'});
+export const refitStructures=(modelId:number,towerType?:TowerType)=>request<{model_id:number;state:string}>(`/api/v1/models/${modelId}/fit-structures`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(towerType?{tower_type:towerType}:{})});
 export const updateStructure=(id:number,body:{label?:string;retired?:boolean})=>request<Structure>(`/api/v1/structures/${id}`,json('PATCH',body));
 export const downloadStructureChanges=(siteId:number,code:string)=>download(`/api/v1/sites/${siteId}/structure-changes.csv`,`${code}_structure_changes.csv`);

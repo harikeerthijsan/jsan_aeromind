@@ -1514,21 +1514,22 @@ def _confirm_by_photos(db,m,views):
     return views
 @app.get('/api/v1/inspections/{inspection_id}/cad-sources')
 def cad_sources(inspection_id:int,db:Session=Depends(get_db)):
-    """The clouds Generate CAD can use for this inspection: its newest completed LiDAR model and newest photo model."""
+    """The clouds Generate CAD can use for this inspection: its newest completed LiDAR model and newest photo model, each with the
+    tower type it would be fitted as (the dialog's default)."""
     out,seen=[],set()
     for m in db.scalars(select(Model3D).where(Model3D.inspection_id==inspection_id,Model3D.status=='completed').order_by(Model3D.id.desc())):
         src=_cad_source(m);q=m.quality or {};files=q.get('files') or {}
         if not src or src in seen:continue
-        seen.add(src);fit=q.get('structures_fit')
+        seen.add(src);fit=q.get('structures_fit');kind=_tower_type(db,m)
         if src=='lidar':
             names=', '.join(PurePosixPath(f).stem for f in (q.get('pointcloud') or {}).get('files') or [])[:60]
             out.append({'model_id':m.id,'source':'lidar','label':f'LiDAR point cloud ({names})' if names else 'LiDAR point cloud','points':q.get('dense_points') or (q.get('pointcloud') or {}).get('points_used'),
-                        'metric':True,'on_map':True,'ready':bool(files.get('dense_ply')),'note':None,'fit':fit});continue
+                        'metric':True,'on_map':True,'ready':bool(files.get('dense_ply')),'note':None,'fit':fit,'tower_type':kind});continue
         dense,g=bool(files.get('dense_ply')),q.get('georef')
         note=('build the dense model first' if not dense else 'scale and map position will be detected first' if g is None
               else None if g.get('usable') else (g.get('note') or 'not placed on the map')+('' if q.get('scale') else ': set the scale by measuring a known length'))
         out.append({'model_id':m.id,'source':'photos','label':f"Photo model ({q.get('registered_images') or '?'} photos, {'dense' if dense else 'sparse only'})",
-                    'points':q.get('dense_points') or q.get('sparse_points'),'metric':bool(q.get('scale')),'on_map':bool(g and g.get('usable')),'ready':dense,'note':note,'fit':fit})
+                    'points':q.get('dense_points') or q.get('sparse_points'),'metric':bool(q.get('scale')),'on_map':bool(g and g.get('usable')),'ready':dense,'note':note,'fit':fit,'tower_type':kind})
     return out
 @app.get('/api/v1/models/{model_id}/structures')
 def model_structures(model_id:int,db:Session=Depends(get_db)):
