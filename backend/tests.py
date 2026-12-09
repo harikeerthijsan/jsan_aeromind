@@ -2573,3 +2573,14 @@ def test_lattice_fit_lean_twist_and_noise():
     assert r['status'] == 'ok' and abs(p['height'] - 24.0) < .1 and abs(p['sections'][0]['face_w0'] - 3.4) < .06 and abs(p['sections'][-1]['face_w1'] - 1.6) < .06
     cloud = _lattice_tower(np.random.default_rng(62))
     assert lf.fit(*cloud, seeds=[(0, 0)])[0]['params'] == lf.fit(*cloud, seeds=[(0, 0)])[0]['params']
+
+def test_lattice_fit_panels_and_patterns():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    want = list(np.arange(.5, 24, 2.4))  # the horizontals (panel bottoms)
+    for pattern in ('X', 'K', 'diagonal'):
+        p = lf.fit(*_lattice_tower(np.random.default_rng(70), pattern=pattern), seeds=[(0, 0)])[0]['params']
+        P = p['panels']; assert len(P) >= len(want) - 1
+        assert all(min(abs(x['z0'] - w) for w in want) < .15 for x in P)
+        named = [x['pattern'] for x in P]; assert named.count(pattern) >= .8 * len(named), (pattern, named)
+        assert all(x['faces_seen'] == 3 and not x['assumed'] for x in P)

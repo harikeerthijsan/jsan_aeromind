@@ -31,6 +31,12 @@ LEG_GATE_M = {False: 0.3, True: 0.4}   # a slice's leg position within this of t
 LEG_CORE_M = 0.15              # noisy clouds: a leg's centre from its points this close to their first median
 LEG_R_MAX_M = 0.15             # a leg tube's radius at most (a circle fitted to its cross-section)
 HEAD_WIDER_M, HEAD_MIN_M = 0.5, 1.0   # the head: the outline 0.5 m wider than the body just below it, for 1 m or more
+FACE_TOL_M = 0.15              # a face's points: this close to the plane through its two legs
+FACE_EDGE = 0.12               # ... and this share of the face width away from either leg
+HORIZ_FILL = 0.6               # a horizontal: a 5 cm row holding points across this share of the face
+PATTERN_TOL = 0.1              # a brace: points this close (share of the face) to its line in the panel's frame
+PATTERN_MIN = 0.3              # a pattern needs this share of the panel's points on its braces
+FACE_MIN_POINTS = 30
 BREAK_MIN_DEG = 1.0            # a section ends where the legs' direction changes by more than this
 BREAK_GAIN = 0.5               # ... and the break removes at least this share of the face-width misfit
 FAILED_BELOW, PARTIAL_BELOW = 0.4, 0.6   # shares of the legs' slices that show them (status)
@@ -65,6 +71,17 @@ def _find(P):
     return [xy[ids == i].mean(0) for i in range(1, m + 1) if (ids == i).any()]
 
 
+def _centre(X):
+    """A slice's centre: the centroid of its outline (convex hull), whatever the braces inside it are like. The points'
+    median is pulled towards wherever the braces gather (K bracing: towards one leg), and the legs then look uneven."""
+    from scipy.spatial import ConvexHull, QhullError
+    m = np.median(X, 0); r = np.hypot(*(X - m).T); X = X[r <= 1.5 * np.percentile(r, 75)]  # its core: clutter beside it is further out
+    try: h = X[ConvexHull(X).vertices]
+    except (QhullError, ValueError): return np.median(X, 0)
+    x, y = h[:, 0], h[:, 1]; x1, y1 = np.roll(x, -1), np.roll(y, -1); cr = x * y1 - x1 * y; a = cr.sum() / 2
+    return np.array([((x + x1) * cr).sum(), ((y + y1) * cr).sum()]) / (6 * a) if abs(a) > 1e-9 else np.median(X, 0)
+
+
 def _bearings(X, H, z0, z1):
     """The legs' bearings round the body between z0 and z1: per BODY_SLICE_M slice, the bearings of its outer points from
     the slice's centre; their histogram has one peak per leg. 3 or 4 legs, whichever regular pattern holds points in every
@@ -73,7 +90,7 @@ def _bearings(X, H, z0, z1):
     for s in np.arange(z0, z1, BODY_SLICE_M):
         m = np.flatnonzero((H >= s) & (H < s + BODY_SLICE_M))
         if len(m) < 40: continue
-        v = X[m] - np.median(X[m], 0); r = np.hypot(*v.T); outer = r >= OUTER * np.percentile(r, 98)
+        v = X[m] - _centre(X[m]); r = np.hypot(*v.T); outer = r >= OUTER * np.percentile(r, 98)
         th.append(np.degrees(np.arctan2(v[outer, 0], v[outer, 1])) % 360)
     if not th: return 0, None
     # every slice counts the same: an antenna head holds 10-100 times the points of a slice of the body (TWR-002)
@@ -97,7 +114,7 @@ def _leg_points(X, H, z0, z1, n, b0):
     for i, s in enumerate(zs):
         m = np.flatnonzero((H >= s) & (H < s + SLICE_M))
         if len(m) < 3 * n: continue
-        c = np.median(X[m], 0); v = X[m] - c; r = np.hypot(*v.T); th = np.degrees(np.arctan2(v[:, 0], v[:, 1])) % 360
+        c = _centre(X[m]); v = X[m] - c; r = np.hypot(*v.T); th = np.degrees(np.arctan2(v[:, 0], v[:, 1])) % 360
         for k in range(n):
             sec = np.abs((th - b0 - k * 360 / n + 180) % 360 - 180) <= LEG_SECTOR_DEG
             if sec.sum() < LEG_MIN_POINTS: continue
@@ -132,7 +149,7 @@ def _head_start(X, H, top):
     for s in np.arange(.5, top, BODY_SLICE_M):
         m = (H >= s) & (H < s + BODY_SLICE_M)
         if m.sum() < 20: continue
-        v = X[m] - np.median(X[m], 0); zs.append(s + BODY_SLICE_M / 2); r.append(float(np.percentile(np.hypot(*v.T), 98)))
+        v = X[m] - np.median(X[m], 0); zs.append(s + BODY_SLICE_M / 2); r.append(float(np.percentile(np.hypot(*v.T), 98)))  # all points: a head's spread counts
     zs, r = np.array(zs), np.array(r); run = int(round(HEAD_MIN_M / BODY_SLICE_M))
     below = np.array([r[(zs >= h - 3) & (zs < h - .25)].max() if ((zs >= h - 3) & (zs < h - .25)).any() else np.inf for h in zs])
     wide = (r - below > HEAD_WIDER_M) & (zs >= top / 2)
@@ -215,7 +232,11 @@ def fit_one(all_points, P, xy, noisy=False):
             if ok.sum() < 4: ok = np.isfinite(pos[:, k, 0]) & inb  # too little in this section: the whole body
             (sx, ix), (sy, iy) = _line(zs[ok], pos[ok, k, 0]), _line(zs[ok], pos[ok, k, 1]); L.append((np.array([sx, sy]), np.array([ix, iy])))
         lines.append(L)
-    leg_at = lambda k, h: (lambda sl: sl[k][1] + sl[k][0] * h)(lines[min(np.searchsorted(edges, h, side='right') - 1, len(lines) - 1)])
+    def leg_at(k, h):
+        """Leg k's centre at height h (a number, or an array of heights -> (N, 2)): its line in that height's section."""
+        h = np.asarray(h, float); i = np.clip(np.searchsorted(edges, h, side='right') - 1, 0, len(lines) - 1)
+        sl = np.array([lines[j][k][0] for j in range(len(lines))]); ic = np.array([lines[j][k][1] for j in range(len(lines))])
+        return ic[i] + sl[i] * h[..., None]
     cen = np.array([np.mean([leg_at(k, h) for k in range(n)], 0) for h in zs])  # axis: the legs' centroid
     (ax_s, ax_i), (ay_s, ay_i) = _line(zs[inb], cen[inb, 0]), _line(zs[inb], cen[inb, 1]); slope = np.array([ax_s, ay_s]); c0 = np.array([ax_i, ay_i])
     ang = lambda h: np.degrees(np.arctan2(*(leg_at(0, h) - (c0 + slope * h))))
@@ -229,7 +250,7 @@ def fit_one(all_points, P, xy, noisy=False):
               'leg_lines': [{'bearing': round(float(np.degrees(np.arctan2(*(leg_at(k, 0.0) - c0))) % 360), 1), 'base': rel(leg_at(k, 0.0)), 'top': rel(leg_at(k, legs_top)), 'assumed_m': 0.0}
                             for k in range(n)],
               'sections': [{'z0': round(s0, 3), 'z1': round(s1, 3), 'face_w0': round(width(s0), 3), 'face_w1': round(width(s1), 3)} for s0, s1 in zip(edges[:-1], edges[1:])],
-              'panels': [], 'platforms': [], 'head': None, 'equipment': [],
+              'panels': _panels(Q, z, leg_at, n, edges[-1]), 'platforms': [], 'head': None, 'equipment': [],
               'coverage': {'legs_seen_pct': round(100 * legs_seen), 'slices_with_all_legs_pct': round(100 * seen)}}
     notes = []
     if seen < LEAN_SEEN: notes.append('lean uncertain')
@@ -238,6 +259,50 @@ def fit_one(all_points, P, xy, noisy=False):
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'lattice',
             'status': 'partial' if legs_seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
             'geometry': _members(params, c0, ground, leg_at, edges, n)}
+
+
+def _face_points(Q, H, leg_at, n, k):
+    """Points on face k (legs k and k+1) away from both legs: (share across the face from leg k, height)."""
+    a, b = leg_at(k, H), leg_at((k + 1) % n, H); ab = b - a
+    f = ((Q[:, :2] - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-9)
+    d = np.linalg.norm(Q[:, :2] - (a + f[:, None] * ab), axis=1)
+    on = (d < FACE_TOL_M) & (f > FACE_EDGE) & (f < 1 - FACE_EDGE)
+    return f[on], H[on]
+
+
+def _panels(Q, H, leg_at, n, legs_top):
+    """Bracing panels. On each face, horizontals are 5 cm rows whose points spread across HORIZ_FILL of the width; the
+    horizontals of all faces (within 15 cm) bound the panels. Between two of them the braces are read from where the face's
+    points lie in the panel's frame (share across f, share up t): X = both diagonals (f = t and f = 1 - t), diagonal = one,
+    K = from mid-height of one leg to the corners of the other (f = |2t - 1|, or mirrored)."""
+    body = H < legs_top; faces = [_face_points(Q[body], H[body], leg_at, n, k) for k in range(n)]
+    rows = []
+    for f, h in faces:
+        if len(f) < FACE_MIN_POINTS: continue
+        b = (h / .05).astype(int)
+        for r in np.unique(b):
+            if len(np.unique((f[b == r] * 10).astype(int))) >= HORIZ_FILL * 10 * (1 - 2 * FACE_EDGE): rows.append((r + .5) * .05)
+    if not rows: return []
+    rows = np.sort(rows); hs, grp = [], [rows[0]]
+    for r in rows[1:]:
+        if r - grp[-1] <= .15: grp.append(r)
+        else: hs.append(float(np.median(grp))); grp = [r]
+    hs.append(float(np.median(grp)))
+    if legs_top - hs[-1] > .5: hs.append(float(legs_top))  # the last panel ends at the legs' top
+    out = []
+    for z0, z1 in zip(hs[:-1], hs[1:]):
+        if z1 - z0 < .5: continue
+        votes, seen = [], 0
+        for f, h in faces:
+            t = (h - z0) / (z1 - z0); m = (t > .12) & (t < .88)
+            if m.sum() < FACE_MIN_POINTS: continue
+            seen += 1; ff, tt = f[m], t[m]; near = lambda g: float((np.abs(ff - g) < PATTERN_TOL).mean())
+            d1, d2, k1, k2 = near(tt), near(1 - tt), near(np.abs(2 * tt - 1)), near(1 - np.abs(2 * tt - 1))
+            score = {'X': d1 + d2 if min(d1, d2) >= PATTERN_MIN / 2 else 0, 'diagonal': max(d1, d2) if min(d1, d2) < PATTERN_MIN / 2 else 0, 'K': max(k1, k2)}
+            best = max(score, key=score.get); votes.append(best if score[best] >= PATTERN_MIN else 'unknown')
+        if not seen: continue
+        out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'pattern': max(set(votes), key=lambda v: (votes.count(v), v != 'unknown')), 'faces_seen': seen, 'assumed': False})
+    return out
 
 
 def _members(params, c0, ground, leg_at, edges, n):
