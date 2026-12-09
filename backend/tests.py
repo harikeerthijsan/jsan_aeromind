@@ -2486,3 +2486,90 @@ def test_structure_fit_photogrammetry_noise():
         assert r['status'] == 'ok' and abs(p['height'] - 15.2) < .05 and abs(p['shaft']['d_base'] - .64) < .02 and abs(p['shaft']['d_top'] - .41) < .02
         assert abs(p['lean']['mm_per_m'] - 4.0) < 1.5 and 'photogrammetry' in r['note']
     r = sf.fit(*_pole_cloud(np.random.default_rng(41)), seeds=[(0, 0)], noisy=True)[0]; assert not r['note']  # 7 mm: nothing widened
+
+# ---------- lattice towers (app/lattice_fit.py) ----------
+def _lattice_tower(rng, *, legs=3, height=24.0, base_w=3.4, break_w=2.0, break_z=12.0, top_w=1.6, leg_d=.12, member_d=.06,
+                   panel_h=2.4, pattern='X', lean=(0., 0.), twist=0.0, bearing0=90.0, platform=None, head=None, antennas=(),
+                   noise=.007, density=2500, hide=(), centre=(0., 0.)):
+    """LiDAR-like lattice tower on flat ground -> (points Nx3, colors Nx3), metres, z up. Legs (regular polygon, side = face
+    width between leg centres) taper base_w -> break_w at break_z -> top_w at height; leg k sits at compass bearing
+    bearing0 + k * 360 / legs (+ twist * z / height); the axis leans by lean (m per m, east / north). Panels every panel_h
+    from 0.5 m: a horizontal on each face and diagonals by pattern ('X', 'K', 'diagonal'). platform=(z, out): a grating ring
+    `out` metres outside the legs; head=(z0, z1, width): a frame above the legs; antennas=[(bearing, z0, z1)] boxes
+    0.45 x 0.2 on the head. hide=[('leg', k, z0, z1) | ('face', k, z0, z1)]: no points there (face k: legs k to k+1)."""
+    import numpy as np
+    c0 = np.asarray(centre, float); s = np.asarray(lean, float)
+    def width(z): return np.where(z <= break_z, base_w + (break_w - base_w) * z / break_z, break_w + (top_w - break_w) * (z - break_z) / (height - break_z))
+    R = lambda z: width(z) / (2 * np.sin(np.pi / legs))
+    def leg_xy(k, z):
+        b = np.radians(bearing0 + k * 360 / legs + twist * np.asarray(z) / height)
+        return c0 + np.outer(z, s) + np.c_[R(z) * np.sin(b), R(z) * np.cos(b)]
+    def rod(p0, p1, r, n=None):
+        p0, p1 = np.asarray(p0, float), np.asarray(p1, float); a = p1 - p0; L = np.linalg.norm(a)
+        if L < 1e-6: return np.zeros((0, 3))
+        n = n or max(int(density * np.pi * 2 * r * L), 20); a = a / L
+        e1 = np.cross(a, [0, 0, 1.]) if abs(a[2]) < .9 else np.array([1., 0, 0]); e1 /= np.linalg.norm(e1); e2 = np.cross(a, e1)
+        f = rng.uniform(0, L, n); th = rng.uniform(0, 2 * np.pi, n)
+        return p0 + np.outer(f, a) + r * (np.outer(np.cos(th), e1) + np.outer(np.sin(th), e2))
+    P3 = lambda k, z: np.r_[leg_xy(k, np.array([z]))[0], z]
+    parts = []
+    for k in range(legs):  # legs: piecewise along their (tapering, twisting) line
+        zs = np.linspace(0, height, 25)
+        for z0, z1 in zip(zs[:-1], zs[1:]): parts.append(rod(P3(k, z0), P3(k, z1), leg_d / 2))
+    hz = np.arange(.5, height, panel_h)
+    for z0, z1 in zip(hz, list(hz[1:]) + [height]):
+        for k in range(legs):
+            a, b = k, (k + 1) % legs
+            parts.append(rod(P3(a, z0), P3(b, z0), member_d / 2))
+            if pattern == 'X': parts += [rod(P3(a, z0), P3(b, z1), member_d / 2), rod(P3(b, z0), P3(a, z1), member_d / 2)]
+            elif pattern == 'diagonal': parts.append(rod(P3(a, z0), P3(b, z1), member_d / 2))
+            elif pattern == 'K':
+                zm = (z0 + z1) / 2; parts += [rod(P3(a, zm), P3(b, z0), member_d / 2), rod(P3(a, zm), P3(b, z1), member_d / 2)]
+    if platform:
+        z, out = platform; n = int(density * 2 * np.pi * (R(z) + out / 2) * out); th = rng.uniform(0, 2 * np.pi, n); rr = R(z) + rng.uniform(0, out, n)
+        parts.append(np.c_[c0 + z * s + np.c_[rr * np.sin(th), rr * np.cos(th)], np.full(n, z)])
+    if head:
+        z0, z1, w = head; Rh = w / (2 * np.sin(np.pi / legs)); hp = lambda k, z: np.r_[c0 + z * s + Rh * np.array([np.sin(np.radians(bearing0 + k * 360 / legs)), np.cos(np.radians(bearing0 + k * 360 / legs))]), z]
+        for k in range(legs):
+            parts += [rod(hp(k, z0), hp(k, z1), member_d / 2), rod(hp(k, z0), hp((k + 1) % legs, z0), member_d / 2), rod(hp(k, z1), hp((k + 1) % legs, z1), member_d / 2),
+                      rod(P3(k, height), hp(k, z0), member_d / 2)]
+        for b, a0, a1 in antennas:
+            u = np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]); t = np.array([u[1], -u[0]]); cen = c0 + (a0 + a1) / 2 * s + (Rh + .25) * u
+            for area, f in [(.45 * (a1 - a0), lambda n: (rng.uniform(-.225, .225, n), rng.choice([-.1, .1], n), rng.uniform(a0, a1, n))),
+                            (.2 * (a1 - a0), lambda n: (rng.choice([-.225, .225], n), rng.uniform(-.1, .1, n), rng.uniform(a0, a1, n)))]:
+                x, y, z = f(int(density * 2 * area)); parts.append(np.c_[cen + np.outer(x, t) + np.outer(y, u), z])
+    P = np.vstack(parts); P += rng.normal(0, noise, P.shape)
+    for kind, k, z0, z1 in hide:
+        z = P[:, 2]; inz = (z >= z0) & (z <= z1)
+        if kind == 'leg': P = P[~(inz & (np.linalg.norm(P[:, :2] - leg_xy(k, z), axis=1) < .3))]
+        else:
+            a, b = leg_xy(k, z), leg_xy((k + 1) % legs, z); ab = b - a; f = np.clip(((P[:, :2] - a) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
+            on = np.linalg.norm(P[:, :2] - (a + f[:, None] * ab), axis=1) < .15; P = P[~(inz & on & (f > .08) & (f < .92))]
+    C = np.full((len(P), 3), 150, np.uint8)
+    n = 30000; r = 8 * np.sqrt(rng.uniform(0, 1, n)); th = rng.uniform(0, 2 * np.pi, n)
+    G = np.c_[c0 + np.c_[r * np.cos(th), r * np.sin(th)], rng.normal(0, noise, n)]
+    return np.vstack([P, G]), np.vstack([C, np.full((n, 3), 120, np.uint8)])
+
+def _face_widths(p):
+    return [(s['z0'], s['z1'], s['face_w0'], s['face_w1']) for s in p['sections']]
+
+def test_lattice_fit_legs_height_sections():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    for legs in (3, 4):
+        r = lf.fit(*_lattice_tower(np.random.default_rng(50 + legs), legs=legs), seeds=[(0, 0)])[0]; p = r['params']
+        assert r['kind'] == 'lattice' and r['status'] == 'ok' and p['legs'] == legs and abs(p['height'] - 24.0) < .05
+        S = p['sections']; assert len(S) == 2 and abs(S[0]['z1'] - 12.0) < .3
+        assert abs(S[0]['face_w0'] - 3.4) < .03 and abs(S[0]['face_w1'] - 2.0) < .03 and abs(S[1]['face_w1'] - 1.6) < .03
+        assert all(min(abs((L['bearing'] - (90 + k * 360 / legs) + 180) % 360 - 180) for k in range(legs)) < 3 for L in p['leg_lines'])
+    assert lf.FITTER_VERSION == 'lattice-1'
+
+def test_lattice_fit_lean_twist_and_noise():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    p = lf.fit(*_lattice_tower(np.random.default_rng(60), lean=(.003, 0.), twist=6.0), seeds=[(0, 0)])[0]['params']
+    assert abs(p['lean']['mm_per_m'] - 3.0) < .5 and abs((p['lean']['direction_deg'] - 90 + 180) % 360 - 180) < 10 and abs(p['twist_deg'] - 6.0) < 1.0
+    r = lf.fit(*_lattice_tower(np.random.default_rng(61), noise=.03), seeds=[(0, 0)], noisy=True)[0]; p = r['params']
+    assert r['status'] == 'ok' and abs(p['height'] - 24.0) < .1 and abs(p['sections'][0]['face_w0'] - 3.4) < .06 and abs(p['sections'][-1]['face_w1'] - 1.6) < .06
+    cloud = _lattice_tower(np.random.default_rng(62))
+    assert lf.fit(*cloud, seeds=[(0, 0)])[0]['params'] == lf.fit(*cloud, seeds=[(0, 0)])[0]['params']
