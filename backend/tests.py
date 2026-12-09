@@ -2620,3 +2620,42 @@ def test_lattice_fit_members():
     mem = [g for g in G if g['ref'] == f'panels[{pan}]']; assert any(g.get('assumed') for g in mem) and any(not g.get('assumed') for g in mem)
     assert next(g for g in G if g['ref'] == 'platforms[0]')['type'] == 'ring' and next(g for g in G if g['ref'] == 'equipment[0]')['type'] == 'box'
     again = lf.fit(*cloud, seeds=[(0, 0)])[0]; assert again['params'] == p and again['geometry'] == G
+
+# ---------- generic CAD layer (app/cad_generic.py) ----------
+def _scene(rng, noise=.007):
+    """A monopole with two cabinets (4 m and 12.5 m out), a straight fence and a lamp post round it, two trees (green and
+    brown) and ground, 15 m round."""
+    import numpy as np
+    P, C = _pole_cloud(rng, cabinets=[(-4, 3, 1.0, 1.6, 1.8, 20), (11, 6, 1.2, 2.0, 2.2, 0)], fence=([(5, -3), (5, 3)], 2.0, []), ground_r=15, noise=noise)
+    post = np.c_[np.array([-6., -5.]) + .05 * np.c_[np.cos(t := rng.uniform(0, 2 * np.pi, 6000)), np.sin(t)], rng.uniform(0, 3, 6000)]
+    trees = []
+    for (x, y), col in (((5., -7.), (60, 140, 50)), ((-7., 6.), (95, 85, 70))):
+        n = 40000; xy = rng.normal(0, .9, (n, 2)); top = 4 * (1 - (np.hypot(*xy.T) / 2.2) ** 2); keep = top > .5
+        trees.append((np.c_[np.array([x, y]) + xy[keep], rng.uniform(.6, 1, keep.sum()) * top[keep]], col))
+    P = np.vstack([P, post + rng.normal(0, noise, post.shape)] + [t for t, _ in trees])
+    C = np.vstack([C, np.full((len(post), 3), 160, np.uint8)] + [np.tile(np.array(col, np.uint8), (len(t), 1)) for t, col in trees])
+    return P, C
+
+def test_cad_generic_shapes_round_a_structure():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import cad_generic as cg, structure_fit as sf
+    P, C = _scene(np.random.default_rng(100))
+    fit = sf.fit(P, C, seeds=[(0, 0)])[0]
+    out = cg.generate(P, C, [fit['xy']], fit['geometry']); M = out['members']
+    assert out['version'] == 'generic-1' and M
+    at = lambda m: np.asarray(m.get('center') or np.mean([m['p0'], m['p1']], 0))[:2]
+    assert not [m for m in M if np.hypot(*(at(m) - [-4, 3])) < 1.0]  # a cabinet the monopole fitter recognised: its member draws it
+    box = [m for m in M if m['kind'] == 'box' and np.hypot(*(at(m) - [11, 6])) < .3]; assert len(box) == 1  # beyond its 10 m: generic
+    assert sorted(box[0]['size'][:2]) == pytest.approx([1.2, 2.0], abs=.12) and abs(box[0]['size'][2] - 2.2) < .1
+    assert any(m['kind'] == 'plate' and abs(at(m)[0] - 5) < .2 for m in M)  # the fence
+    assert any(m['kind'] in ('tube', 'bar') and np.hypot(*(at(m) - [-6, -5])) < .3 for m in M)  # the post
+    assert not [m for m in M if min(np.hypot(*(at(m) - [5, -7])), np.hypot(*(at(m) - [-7, 6]))) < 2.0]  # no trees
+    assert not [m for m in M if np.hypot(*(at(m) - fit['xy'])) < .6]  # the pole is the recognised layer's
+    assert all(len(m['id']) for m in M) and cg.generate(P, C, [fit['xy']], fit['geometry']) == out
+
+def test_cad_generic_leaves_a_recognised_lattice_alone():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import cad_generic as cg, lattice_fit as lf
+    P, C = _lattice_tower(np.random.default_rng(101), head=(24.0, 27.0, 2.0), antennas=[(30, 24.5, 26.5)])
+    r = lf.fit(P, C, seeds=[(0, 0)])[0]
+    assert cg.generate(P, C, [r['xy']], r['geometry'])['members'] == []  # its legs, braces and head are all the recognised layer's
