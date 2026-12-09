@@ -28,11 +28,13 @@ LEG_MIN_POINTS = 8
 LEG_NEAR_M = 0.25              # a leg's own points: this close to its first line (its tube, not the braces beyond)
 LEG_GATE_M = {False: 0.3, True: 0.4}   # a slice's leg position within this of the leg's straight line (LiDAR, photos): loose,
                                 # a leg bends at a taper break (~0.2 m off one line), clutter round the foot is further
+LEG_CORE_M = 0.15              # noisy clouds: a leg's centre from its points this close to their first median
 LEG_R_MAX_M = 0.15             # a leg tube's radius at most (a circle fitted to its cross-section)
-HEAD_WIDER_M, HEAD_MIN_M = 0.5, 1.0   # the head: the outline 0.5 m wider than the body's trend, for 1 m or more
+HEAD_WIDER_M, HEAD_MIN_M = 0.5, 1.0   # the head: the outline 0.5 m wider than the body just below it, for 1 m or more
 BREAK_MIN_DEG = 1.0            # a section ends where the legs' direction changes by more than this
 BREAK_GAIN = 0.5               # ... and the break removes at least this share of the face-width misfit
-FAILED_BELOW, PARTIAL_BELOW, LEAN_SEEN = 0.4, 0.6, 0.7   # shares of the body's slices that show every leg
+FAILED_BELOW, PARTIAL_BELOW = 0.4, 0.6   # shares of the legs' slices that show them (status)
+LEAN_SEEN = 0.7                # share of the body's slices that show every leg (else the lean is uncertain)
 FIND_CELL_M, FIND_MIN_M, FIND_MERGE_M = 0.25, 6.0, 6.0   # finding towers without seeds: tall columns, merged per tower
 
 
@@ -124,18 +126,16 @@ def _gate(zs, pos, n, tol):
 
 def _head_start(X, H, top):
     """Where the head (antenna frame, platforms) starts: the lowest height above half the tower where the outline (98th
-    percentile of the distance from the slice's centre) stands HEAD_WIDER_M beyond the body's trend below it, for at least
-    HEAD_MIN_M. None when the outline never widens like that."""
+    percentile of the distance from the slice's centre) stands HEAD_WIDER_M wider than anywhere in the 3 m below it, for
+    at least HEAD_MIN_M. A tower only narrows going up, whatever its taper breaks; only a head widens it. None without."""
     zs, r = [], []
     for s in np.arange(.5, top, BODY_SLICE_M):
         m = (H >= s) & (H < s + BODY_SLICE_M)
         if m.sum() < 20: continue
         v = X[m] - np.median(X[m], 0); zs.append(s + BODY_SLICE_M / 2); r.append(float(np.percentile(np.hypot(*v.T), 98)))
-    zs, r = np.array(zs), np.array(r)
-    low = zs < top / 2
-    if low.sum() < 4: return None
-    slope, icpt = _line(zs[low], r[low]); wide = (r - (icpt + slope * zs) > HEAD_WIDER_M) & (zs >= top / 2)
-    run = int(round(HEAD_MIN_M / BODY_SLICE_M))
+    zs, r = np.array(zs), np.array(r); run = int(round(HEAD_MIN_M / BODY_SLICE_M))
+    below = np.array([r[(zs >= h - 3) & (zs < h - .25)].max() if ((zs >= h - 3) & (zs < h - .25)).any() else np.inf for h in zs])
+    wide = (r - below > HEAD_WIDER_M) & (zs >= top / 2)
     for i in range(len(zs) - run + 1):
         if wide[i:i + run].all(): return float(zs[i] - BODY_SLICE_M / 2)
     return None
@@ -156,7 +156,9 @@ def _recentre(X, H, zs, pos, n, tol=CIRCLE_TOL_M):
             near = m & (np.linalg.norm(X - p, axis=1) < LEG_NEAR_M)
             if near.sum() < 3: continue
             c = circle(X[near], np.random.default_rng(i * n + k), tol=tol, r_min=.015, r_max=LEG_R_MAX_M) if tol and near.sum() >= 20 else None
-            out[i, k] = c['c'] if c and c['frac'] >= .3 else np.median(X[near], 0)  # the tube's centre; braces meeting it are not
+            if c and c['frac'] >= .3: out[i, k] = c['c']; continue  # the tube's centre; braces meeting it are not
+            q = np.median(X[near], 0); close = np.linalg.norm(X[near] - q, axis=1) < LEG_CORE_M  # no circle (noisy): the median of the tube's
+            out[i, k] = np.median(X[near][close], 0) if close.sum() >= 3 else q   # core, not of the braces reaching in
     return out
 
 
@@ -198,8 +200,9 @@ def fit_one(all_points, P, xy, noisy=False):
     pos = _gate(zs, pos, n, LEG_GATE_M[noisy])  # cabinets, fences, a hedge round the foot are no leg (TWR-002: up to 4 m)
     pos = _recentre(X, z, zs, pos, n, tol=None if noisy else CIRCLE_TOL_M)  # a photo cloud's noise (2-4 cm) hides a 6 cm tube's round: its median
     inb = (zs >= body[0]) & (zs <= body[1]); full = np.isfinite(pos[:, :, 0]).all(1)
-    seen = float(full[inb].mean()) if inb.any() else 0.0
-    if seen < FAILED_BELOW: return failed(f'only {seen:.0%} of its height shows all {n} legs')
+    seen = float(full[inb].mean()) if inb.any() else 0.0  # every leg in the same slice: what the axis (lean) needs
+    legs_seen = float(np.isfinite(pos[inb, :, 0]).mean()) if inb.any() else 0.0  # how much of the legs shows: the status
+    if legs_seen < FAILED_BELOW: return failed(f'only {legs_seen:.0%} of its legs show')
     w = np.array([np.mean([np.linalg.norm(p[k] - p[(k + 1) % n]) for k in range(n)]) if np.isfinite(p).all() else np.nan for p in pos])
     legs_top = head_z0 or top  # the legs end where the head starts
     breaks = _breaks(zs[inb], w[inb], n); edges = [0.0, *breaks, legs_top]
@@ -227,13 +230,13 @@ def fit_one(all_points, P, xy, noisy=False):
                             for k in range(n)],
               'sections': [{'z0': round(s0, 3), 'z1': round(s1, 3), 'face_w0': round(width(s0), 3), 'face_w1': round(width(s1), 3)} for s0, s1 in zip(edges[:-1], edges[1:])],
               'panels': [], 'platforms': [], 'head': None, 'equipment': [],
-              'coverage': {'slices_with_all_legs_pct': round(100 * seen)}}
+              'coverage': {'legs_seen_pct': round(100 * legs_seen), 'slices_with_all_legs_pct': round(100 * seen)}}
     notes = []
     if seen < LEAN_SEEN: notes.append('lean uncertain')
-    if seen < PARTIAL_BELOW: notes.append(f'only {seen:.0%} of its height shows all {n} legs')
+    if legs_seen < PARTIAL_BELOW: notes.append(f'only {legs_seen:.0%} of its legs show')
     base = c0
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'lattice',
-            'status': 'partial' if seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
+            'status': 'partial' if legs_seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
             'geometry': _members(params, c0, ground, leg_at, edges, n)}
 
 
