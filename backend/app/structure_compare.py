@@ -26,7 +26,15 @@ THRESHOLDS = {  # TWR-001, same survey, seed moved 40 cm: height +-1 mm, diamete
     'cabinet_match': 0.75,     # m between centres: the same cabinet
     'cabinet_move': 0.30,      # m: moved
     'cabinet_side': 0.15,      # m: a side or its height changed (replaced by another model)
+    'face_width': 0.03,        # m: a lattice tower's face, at its base, its taper breaks (matched within FACE_AT_M) and its top
+    'platform_z': 0.30,        # m: the same platform
+    'equipment_match': 15.0,   # degrees round the axis, and EQUIPMENT_MATCH_Z in height: the same equipment
+    'equipment_match_z': 0.30,
+    'equipment_bearing': 5.0,  # degrees: moved round the tower
+    'equipment_z': 0.15,       # m: moved up or down
+    'panel_z': 0.30,           # m: the same bracing panel
 }
+FACE_AT_M = 0.5
 LEAN_HAS_DIRECTION = 2.0       # mm/m: a smaller lean has no meaningful direction
 
 
@@ -98,6 +106,7 @@ def compare(prev, cur):
            lambda p, c: abs(_angle(p['bearing'], c['bearing'])) if overlap(p, c) > 0 and abs(_angle(p['bearing'], c['bearing'])) <= T['bearing'] else None)
     _antennas(out, prev.get('antennas') or [], cur.get('antennas') or [])
     _ladders_rrus_cabinets(out, prev, cur)
+    if cur.get('kind') == 'lattice': _lattice(out, prev, cur)
     return out
 
 
@@ -141,3 +150,29 @@ def _antennas(out, prev, cur):
         for k in ('z0', 'z1'): _scalar(out, f'antenna.{k}', ref, prev[i][k], cur[j][k], T['antenna_z'])
     for j in sorted(set(range(len(cur))) - {j for _, j in matched}): out.append(_change('antenna', 'added', f'antennas[{j}]', None, cur[j]))
     for i in sorted(set(range(len(prev))) - {i for i, _ in matched}): out.append(_change('antenna', 'removed', None, prev[i], None, previous_ref=f'antennas[{i}]'))
+
+
+def _lattice(out, prev, cur):
+    """A lattice tower: face widths at its base, taper breaks and top; platforms by height; equipment by bearing and height;
+    a bracing pattern measured in both surveys that differs is a 'check' (listed, not counted: patterns are read from
+    points, a hidden diagonal can change the reading). Assumed panels are never compared."""
+    T = THRESHOLDS
+    def widths(p):
+        S = p.get('sections') or []
+        return [(S[0]['z0'], S[0]['face_w0'])] + [(x['z1'], x['face_w1']) for x in S] if S else []
+    pw, cw = widths(prev), widths(cur)
+    for z, w in cw:
+        m = [v for zz, v in pw if abs(zz - z) <= FACE_AT_M]
+        if m and abs(w - m[0]) > T['face_width']: c = _change('face_width', 'changed', 'leg_lines[0]', m[0], w, 'm', T['face_width']); c['at_m'] = z; out.append(c)
+    _matched(out, 'platform', 'platforms', prev.get('platforms') or [], cur.get('platforms') or [],
+             lambda p, c: abs(p['z'] - c['z']) if abs(p['z'] - c['z']) <= T['platform_z'] else None, lambda p, c, ref: None)
+    brg = lambda p, c: abs(_angle(p['bearing'], c['bearing'])); mid = lambda x: (x['z0'] + x['z1']) / 2
+    def equip(p, c, ref):
+        _scalar(out, 'equipment.bearing', ref, p['bearing'], c['bearing'], T['equipment_bearing'], 'deg')
+        for k in ('z0', 'z1'): _scalar(out, f'equipment.{k}', ref, p[k], c[k], T['equipment_z'])
+    _matched(out, 'equipment', 'equipment', prev.get('equipment') or [], cur.get('equipment') or [],
+             lambda p, c: brg(p, c) if brg(p, c) <= T['equipment_match'] and abs(mid(p) - mid(c)) <= T['equipment_match_z'] else None, equip)
+    seen = lambda x: not x.get('assumed') and x.get('pattern') not in (None, 'unknown')
+    for j, c in enumerate(cur.get('panels') or []):
+        p = next((x for x in prev.get('panels') or [] if abs(x['z0'] - c['z0']) <= T['panel_z']), None)
+        if p and seen(p) and seen(c) and p['pattern'] != c['pattern']: out.append(_change('panel.pattern', 'check', f'panels[{j}]', p['pattern'], c['pattern']))

@@ -1407,6 +1407,8 @@ def _previous_fit(db,fit):
     if not earlier:return None,'no earlier survey of this structure'
     src=fit.source or 'lidar';earlier=[f for f in earlier if (f.source or 'lidar')==src]  # photogrammetry noise is not a change
     if not earlier:return None,f"the earlier survey was measured with {'LiDAR' if src=='photos' else 'photos'}: not compared"
+    kind=lambda f:(f.params or {}).get('kind') or 'monopole';earlier=[f for f in earlier if kind(f)==kind(fit)]  # a monopole is no lattice tower
+    if not earlier:return None,'the earlier survey was fitted as another tower type: not compared'
     same=[f for f in earlier if f.fitter_version==fit.fitter_version]
     if not same:return None,'the earlier survey was fitted with another version of the fitter: refit it to compare'
     return max(same,key=lambda f:_survey_key(db,f)),None

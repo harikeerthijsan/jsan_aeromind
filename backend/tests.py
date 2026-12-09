@@ -2728,3 +2728,44 @@ def test_fit_structures_worker_lattice_and_scene(tmp_path, monkeypatch):
     assert out['fitter_version'] == 'lattice-1' and out['structures'][0]['kind'] == 'lattice' and out['scene']['version'] == 'generic-1'
     out = tasks.fit_structures({'cloud': 'm/dense/fused.ply', 'seeds': None, 'tower_type': 'other'})
     assert out['structures'] == [] and out['scene']['version'] == 'generic-1'
+
+def _lattice_params(**over):
+    import copy
+    p = {'kind': 'lattice', 'height': 30.0, 'legs': 3, 'lean': {'mm_per_m': 3.0, 'direction_deg': 100.0, 'uncertain': False}, 'twist_deg': 1.0,
+         'sections': [{'z0': 0, 'z1': 12.0, 'face_w0': 3.4, 'face_w1': 2.0}, {'z0': 12.0, 'z1': 24.0, 'face_w0': 2.0, 'face_w1': 1.6}],
+         'panels': [{'z0': .5, 'z1': 2.9, 'pattern': 'X', 'faces_seen': 3, 'assumed': False}, {'z0': 2.9, 'z1': 5.3, 'pattern': 'X', 'faces_seen': 1, 'assumed': True}],
+         'platforms': [{'z': 16.0, 'shape': 'ring', 'width': .6}],
+         'equipment': [{'class': 'sector_antenna', 'bearing': 30.0, 'z0': 24.5, 'z1': 26.5, 'size': [.45, .2, 2.0], 'distance': 1.5}]}
+    for k, v in over.items(): p[k] = v
+    return copy.deepcopy(p)
+
+def test_structure_compare_lattice():
+    import copy
+    from app.structure_compare import compare
+    base = _lattice_params(); assert compare(base, _lattice_params()) == []
+    assert compare(base, _lattice_params(height=30.049)) == [] and _kinds(compare(base, _lattice_params(height=30.051))) == {('height', 'changed')}
+    assert _kinds(compare(base, _lattice_params(lean={'mm_per_m': 4.6, 'direction_deg': 100.0, 'uncertain': False}))) == {('lean.mm_per_m', 'changed')}
+    assert _kinds(compare(base, _lattice_params(lean={'mm_per_m': 3.0, 'direction_deg': 100.0, 'uncertain': True}))) == {('lean', 'not_comparable')}
+    s = copy.deepcopy(base['sections']); s[0]['face_w0'] = 3.429; assert compare(base, _lattice_params(sections=s)) == []
+    s[0]['face_w0'] = 3.431; c = compare(base, _lattice_params(sections=s)); assert _kinds(c) == {('face_width', 'changed')} and abs(c[0]['delta'] - .031) < 1e-6
+    assert _kinds(compare(base, _lattice_params(platforms=[]))) == {('platform', 'removed')}
+    assert _kinds(compare(base, _lattice_params(platforms=[{'z': 16.0, 'shape': 'ring', 'width': .6}, {'z': 20.0, 'shape': 'partial', 'width': .5}]))) == {('platform', 'added')}
+    e = copy.deepcopy(base['equipment']); e[0]['bearing'] = 35.1; assert _kinds(compare(base, _lattice_params(equipment=e))) == {('equipment.bearing', 'changed')}
+    assert _kinds(compare(base, _lattice_params(equipment=[]))) == {('equipment', 'removed')}
+    pan = copy.deepcopy(base['panels']); pan[0]['pattern'] = 'K'; c = compare(base, _lattice_params(panels=pan))
+    assert _kinds(c) == {('panel.pattern', 'check')}  # listed, not counted as a change
+    pan = copy.deepcopy(base['panels']); pan[1]['pattern'] = 'K'; assert compare(base, _lattice_params(panels=pan)) == []  # an assumed panel is never compared
+
+def test_monopole_and_lattice_fits_are_not_compared():
+    from datetime import timedelta
+    from app.database import SessionLocal
+    from app.models import Inspection, Structure, StructureFit
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, i2) = _structures_site(db, 'KIND'); db.get(Inspection, i1).created_at = now_utc() - timedelta(days=30); db.commit()
+        a, b = _lidar_model(db, i1), _lidar_model(db, i2)
+        S = Structure(site_id=site_id, label='Tower A', easting=381253.0, northing=391329.0, crs=CRS_BNG, kind='lattice'); db.add(S); db.flush()
+        geo = [{'type': 'frustum', 'ref': 'shaft', 'p0': [0, 0, 0], 'p1': [0, 0, 13], 'r0': .3, 'r1': .2}]
+        db.add(StructureFit(structure_id=S.id, model_id=a, inspection_id=i1, fitter_version='v', status='ok', params=_params(), geometry=geo))
+        db.add(StructureFit(structure_id=S.id, model_id=b, inspection_id=i2, fitter_version='v', status='ok', params=_lattice_params(), geometry=geo)); db.commit()
+        v = client.get(f'/api/v1/models/{b}/structures').json()['structures'][0]
+        assert v['previous'] is None and 'another tower type' in v['previous_reason']
