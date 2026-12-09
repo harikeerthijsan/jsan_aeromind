@@ -256,6 +256,19 @@ class Structure(Base):
     scope: Mapped[str | None] = mapped_column(String(16), nullable=True)  # null / 'site' | 'model': fitted on a photo model that could not be
     # placed on the map, so it is that model's only and never matched to other surveys
 
+class CadScene(Base):
+    # The generic CAD layer of one model (app/cad_generic.py): shapes round its structures that no recogniser names (tubes,
+    # bars, plates, boxes). One per model, replaced by each Generate CAD; not compared between surveys.
+    __tablename__ = 'cad_scenes'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    model_id: Mapped[int] = mapped_column(ForeignKey('models_3d.id'), index=True, unique=True)
+    version: Mapped[str] = mapped_column(String(16))
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True)  # lidar | photos
+    frame: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # photo models: {'to_viewer'}, as structure_fits.frame
+    members: Mapped[list] = mapped_column(JSON, default=list)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
 class StructureFit(Base):
     # A structure as measured in one LiDAR model: tracked values (params) and the CAD members the 3D Twin draws (geometry,
     # model-local metres). Comparisons pair fits of one fitter_version from different inspections.

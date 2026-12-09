@@ -2659,3 +2659,72 @@ def test_cad_generic_leaves_a_recognised_lattice_alone():
     P, C = _lattice_tower(np.random.default_rng(101), head=(24.0, 27.0, 2.0), antennas=[(30, 24.5, 26.5)])
     r = lf.fit(P, C, seeds=[(0, 0)])[0]
     assert cg.generate(P, C, [r['xy']], r['geometry'])['members'] == []  # its legs, braces and head are all the recognised layer's
+
+# ---------- Generate CAD: tower type, lattice fits, the generic scene ----------
+def _fake_lattice(xy):
+    return {'xy': list(xy), 'ground_z': -1.4, 'kind': 'lattice', 'status': 'ok', 'note': None,
+            'params': {'kind': 'lattice', 'height': 30.0, 'legs': 3, 'lean': {'mm_per_m': 2.0, 'direction_deg': 90.0, 'uncertain': False},
+                       'equipment': [{'class': 'unknown', 'bearing': 30.0, 'z0': 24.0, 'z1': 26.0, 'size': [.45, .2, 2.0], 'distance': 1.5}]},
+            'geometry': [{'type': 'frustum', 'ref': 'leg_lines[0]', 'p0': [xy[0] + 1, xy[1], -1.4], 'p1': [xy[0] + .5, xy[1], 20.0], 'r0': .06, 'r1': .06},
+                         {'type': 'box', 'ref': 'equipment[0]', 'center': [xy[0] + .75, xy[1] + 1.3, 23.6], 'bearing': 30.0, 'size': [.45, .2, 2.0]}]}
+
+SCENE = {'version': 'generic-1', 'stats': {'kinds': {'box': 1}}, 'members': [
+    {'type': 'box', 'kind': 'box', 'id': 'g0', 'center': [-4.0, 3.0, -.5], 'bearing': 20.0, 'size': [1.0, 1.6, 1.8]}]}
+
+def test_generate_cad_tower_type_from_request_inspection_or_site(monkeypatch):
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Inspection, Model3D, Site
+    seen = []
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', lambda payload, progress=None: seen.append(payload['tower_type']) or {'fitter_version': 'x', 'structures': [], 'scene': SCENE})
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, _) = _structures_site(db, 'TYPE'); db.get(Site, site_id).tower_type = 'Guyed mast'; db.commit(); m = _lidar_model(db, i1)
+        client.post(f'/api/v1/models/{m}/fit-structures'); db.expire_all()
+        assert seen[-1] == 'lattice' and db.get(Inspection, i1).tower_type == 'lattice'  # a guyed mast is lattice; remembered on the inspection
+        client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'monopole'}); db.expire_all()
+        assert seen[-1] == 'monopole' and db.get(Inspection, i1).tower_type == 'lattice' and db.get(Model3D, m).quality['structures_fit']['tower_type'] == 'monopole'
+        client.post(f'/api/v1/models/{m}/fit-structures'); assert seen[-1] == 'lattice'  # the inspection's type
+        assert client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'rooftop'}).status_code == 422
+
+def test_generate_cad_stores_lattice_fits_and_the_scene(monkeypatch):
+    import numpy as np
+    from sqlalchemy import select
+    from app import tasks
+    from app.database import SessionLocal
+    from app.models import Model3D, RegistrationCandidate, Structure
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', lambda payload, progress=None: {'fitter_version': 'lattice-1', 'structures': [_fake_lattice((0.0, 0.0))], 'scene': SCENE})
+    with TestClient(app) as client, SessionLocal() as db:
+        site_id, (i1, _) = _structures_site(db, 'LAT'); m = _lidar_model(db, i1)
+        M = np.eye(4); M[:3, :3] = [[1, 0, 0], [0, 0, 1], [0, -1, 0]]; q = db.get(Model3D, m).quality; db.get(Model3D, m).quality = {**q, 'transform': M.tolist()}; db.commit()
+        def at(p, cls, n):
+            v = M @ [*p, 1.0]; db.add(RegistrationCandidate(model_id=m, inspection_id=i1, site_id=site_id, class_name=cls, x=v[0], y=v[2], z=v[1], confidence=.8,
+                                                         status='needs_review', evidence_count=n, media_count=2, point_count=40, spread=.1))
+        at([-4.1, 3.1, -.4], 'cabinets', 5); at([.8, 1.3, 23.8], 'sector_antenna', 9); db.commit()
+        assert client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'lattice'}).status_code == 202
+        assert db.scalars(select(Structure).where(Structure.site_id == site_id)).one().kind == 'lattice'
+        v = client.get(f'/api/v1/models/{m}/structures').json()
+        assert v['scene']['version'] == 'generic-1' and v['scene']['members'][0]['class'] == 'cabinets' and v['scene']['members'][0]['detections'] == 5
+        e = v['structures'][0]['fit']['params']['equipment'][0]; assert e['class'] == 'sector_antenna' and e['type'] == {'source': 'photos', 'detections': 9}
+        client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'lattice'})  # a refit replaces the scene
+        assert client.get(f'/api/v1/models/{m}/structures').json()['scene']['members'][0]['id'] == 'g0'
+
+def test_generate_cad_other_type_is_the_scene_only(monkeypatch):
+    from app import tasks
+    from app.database import SessionLocal
+    monkeypatch.setitem(tasks.COMPUTE, 'fit_structures', lambda payload, progress=None: {'fitter_version': 'generic-1', 'structures': [], 'scene': SCENE})
+    with TestClient(app) as client, SessionLocal() as db:
+        _, (i1, _) = _structures_site(db, 'OTH'); m = _lidar_model(db, i1)
+        client.post(f'/api/v1/models/{m}/fit-structures', json={'tower_type': 'other'})
+        v = client.get(f'/api/v1/models/{m}/structures').json()
+        assert v['structures'] == [] and len(v['scene']['members']) == 1 and v['state']['tower_type'] == 'other'
+
+def test_fit_structures_worker_lattice_and_scene(tmp_path, monkeypatch):
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import tasks, reconstruct
+    monkeypatch.setattr(reconstruct, 'RECON_DIR', tmp_path)
+    P, C = _lattice_tower(np.random.default_rng(110))
+    (tmp_path / 'm' / 'dense').mkdir(parents=True); reconstruct.write_ply(tmp_path / 'm' / 'dense' / 'fused.ply', P.astype(np.float32), C)
+    out = tasks.fit_structures({'cloud': 'm/dense/fused.ply', 'seeds': [[0, 0]], 'tower_type': 'lattice'})
+    assert out['fitter_version'] == 'lattice-1' and out['structures'][0]['kind'] == 'lattice' and out['scene']['version'] == 'generic-1'
+    out = tasks.fit_structures({'cloud': 'm/dense/fused.ply', 'seeds': None, 'tower_type': 'other'})
+    assert out['structures'] == [] and out['scene']['version'] == 'generic-1'

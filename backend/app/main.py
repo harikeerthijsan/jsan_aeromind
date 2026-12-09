@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
-from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, now
+from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, now
 from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
 from . import auth
@@ -1261,9 +1261,17 @@ def registrations_status(model_id:int,db:Session=Depends(get_db)):
 # ---------- structures: CAD models of the monopoles in LiDAR models, kept across surveys (app/structure_fit.py) ----------
 STRUCTURE_MATCH_M=1.5  # a fit within this distance of a known structure at the site is that structure
 def _fit_state(db,model,state,**info):
-    """Fitting progress on the model (quality.structures_fit), like the 3D-box state: queued | running | done | failed."""
-    model.quality={**(model.quality or {}),'structures_fit':{'state':state,'at':now().isoformat(),**info}};db.commit()
+    """Fitting progress on the model (quality.structures_fit), like the 3D-box state: queued | running | done | failed; with the
+    tower type being fitted."""
+    q=model.quality or {};info.setdefault('tower_type',q.get('cad_tower_type'))
+    model.quality={**q,'structures_fit':{'state':state,'at':now().isoformat(),**info}};db.commit()
 def _model_dir(model):return (model.quality or {}).get('source_model_dir') or f'{model.inspection_id}_{model.job_id}'
+TOWER_TYPES={'lattice':'lattice','monopole':'monopole','guyed mast':'lattice'}  # a site's type -> the recogniser (others: generic only)
+def _tower_type(db,m):
+    """The tower type Generate CAD fits: the one chosen for this model, else the inspection's (chosen at upload), else the site's."""
+    if (t:=(m.quality or {}).get('cad_tower_type')):return t
+    ins=db.get(Inspection,m.inspection_id);site=db.get(Site,ins.site_id) if ins else None
+    return (ins.tower_type if ins and ins.tower_type else None) or TOWER_TYPES.get(((site.tower_type if site else '') or '').strip().lower(),'other')
 def _cad_source(m):
     """What a model's cloud is: 'lidar' (an uploaded LAS / point cloud), 'photos' (built by COLMAP from the photos) or None."""
     src=(m.quality or {}).get('source');return 'lidar' if src=='pointcloud' else 'photos' if src in (None,'photos') else None
@@ -1284,12 +1292,12 @@ def _fit_prepare(db,model_id):
         import numpy as np
         if not files.get('dense_ply') or not q.get('scale'):raise HTTPException(409,'This photo model needs a dense cloud and a scale')
         A,_,_=_photo_frame(m);T=np.asarray(q.get('transform') or np.eye(4),float)
-        _fit_state(db,m,'running');return {'cloud':cloud,'seeds':None,'to_metric':(A@T).round(9).tolist()}
+        _fit_state(db,m,'running');return {'cloud':cloud,'seeds':None,'to_metric':(A@T).round(9).tolist(),'tower_type':_tower_type(db,m)}
     pc=q.get('pointcloud') or {};origin=pc.get('origin')
     if not origin:raise HTTPException(409,'This model has no point-cloud origin')
     seeds=[[s['x']-origin[0],s['y']-origin[1]] for s in ((pc.get('cameras') or {}).get('structures') or [])]  # where the photos look
     _fit_state(db,m,'running')
-    return {'cloud':cloud,'seeds':seeds or None}
+    return {'cloud':cloud,'seeds':seeds or None,'tower_type':_tower_type(db,m)}
 def _structure_label(n):return 'Pole '+(chr(65+n) if n<26 else str(n+1))
 def _fit_apply(db,result,model_id):
     """Each fitted structure becomes a fit of a known structure at the site (nearest within STRUCTURE_MATCH_M, one each, same
@@ -1316,6 +1324,8 @@ def _fit_apply(db,result,model_id):
     for i,r in enumerate(found):
         db.add(StructureFit(structure_id=match[i],model_id=model_id,inspection_id=m.inspection_id,fitter_version=result.get('fitter_version') or '?',
                             status=r['status'],note=r.get('note'),params=r.get('params') or {},geometry=r.get('geometry') or [],source=src,frame=frame))
+    db.execute(delete(CadScene).where(CadScene.model_id==model_id));sc=result.get('scene')
+    if sc:db.add(CadScene(model_id=model_id,version=sc.get('version') or '?',source=src,frame=frame,members=sc.get('members') or [],stats=sc.get('stats') or {}))
     db.commit();_fit_state(db,m,'done',found=len(found),fitter_version=result.get('fitter_version'));return {'model_id':model_id,'structures':len(found)}
 def _fit_fail(db,error,model_id):
     m=db.get(Model3D,model_id)
@@ -1360,14 +1370,21 @@ def auto_fit(db,model)->bool:
         return True
     except Exception as e:
         print(f'Structure fit for model {getattr(model,"id",None)} not queued: {e}',flush=True);return False
+class FitIn(BaseModel):
+    tower_type:str|None=Field(None,pattern='^(monopole|lattice|other)$')
 @app.post('/api/v1/models/{model_id}/fit-structures',status_code=202)
-def fit_structures(model_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
+def fit_structures(model_id:int,background:BackgroundTasks,data:FitIn|None=None,db:Session=Depends(get_db)):
     """Generate CAD: fit (again) the monopoles in a point-cloud model, LiDAR or photo-built (dense); a photo model is first
     scaled and placed on the map from its photos' GPS. CAD members for the 3D Twin and values compared between surveys."""
     m=db.get(Model3D,model_id)
     if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
-    src=_cad_source(m);q=m.quality or {}
+    src=_cad_source(m)
     if not src:raise HTTPException(400,'Fitting structures needs a point-cloud model')
+    if data and data.tower_type:m.quality={**(m.quality or {}),'cad_tower_type':data.tower_type}  # this model: as chosen in the dialog
+    else:m.quality={k:v for k,v in (m.quality or {}).items() if k!='cad_tower_type'}
+    kind=_tower_type(db,m);m.quality={**m.quality,'cad_tower_type':kind};ins=db.get(Inspection,m.inspection_id)
+    if ins and not ins.tower_type and kind in ('monopole','lattice'):ins.tower_type=kind  # remembered: detection uses the same choice
+    db.commit();q=m.quality or {}
     if src=='photos':  # scaled and placed on the map first (from the photos' GPS / RTK), once
         if not (q.get('files') or {}).get('dense_ply'):raise HTTPException(400,'Build the dense photo model first: structures are fitted to its dense point cloud')
         if 'georef' not in q:
@@ -1433,6 +1450,31 @@ def _not_found(db,site_id,inspection_id,present):
         if fits:out.append((s,max(fits,key=lambda f:_survey_key(db,f))))
     return out
 PHOTO_CONFIRMS={'rrus':('rru',.5),'cabinets':('cabinets',1.0),'ladders':('ladder',.5)}  # fitted item -> detection class, within metres
+EQUIPMENT_CLASSES=('sector_antenna','rru','microwave_dish')  # what a lattice tower's equipment boxes may be
+SCENE_CLASSES=('cabinets','sector_antenna','rru','microwave_dish','ladder','Security Fence')  # what a generic part may be
+SCENE_NEAR_M=.75
+def _candidates_in(db,m,classes,to_viewer):
+    """This model's 3D-placed photo detections of these classes (not rejected), in the frame to_viewer maps to the viewer:
+    [(class, xyz, detections)]."""
+    import numpy as np
+    if not to_viewer:return []
+    inv=np.linalg.inv(np.asarray(to_viewer,float))
+    return [(r.class_name,(inv@[r.x,r.z,r.y,1.0])[:3],r.evidence_count or 0) for r in db.scalars(select(RegistrationCandidate).where(
+        RegistrationCandidate.model_id==m.id,RegistrationCandidate.status!='rejected',RegistrationCandidate.class_name.in_(list(classes))))]
+def _nearest_class(members,cands):
+    """The class of the nearest detection within SCENE_NEAR_M of these members, and how many detections back it."""
+    best=None
+    for cls,p,n in cands:
+        d=min(_member_dist(g,p) for g in members)
+        if d<=SCENE_NEAR_M and (best is None or d<best[0]):best=(d,cls,n)
+    return (best[1],best[2]) if best else (None,0)
+def _classify_scene(db,m,scene):
+    """Generic parts named by the photo detections on them (class, detections); computed on reading, like the fits' types."""
+    cands=_candidates_in(db,m,SCENE_CLASSES,(scene.get('frame') or {}).get('to_viewer') or (m.quality or {}).get('transform'))
+    members=[]
+    for g in scene['members'] or []:
+        cls,n=_nearest_class([g],cands);members.append({**g,**({'class':cls,'detections':n} if cls else {})})
+    return {**scene,'members':members}
 def _member_dist(g,p):
     """Distance (m) from point p to a CAD member: a box's centre, a polyline's nearest segment."""
     import numpy as np
@@ -1456,6 +1498,11 @@ def _confirm_by_photos(db,m,views):
         inv=np.linalg.inv(np.asarray(to_viewer,float)) if to_viewer else None
         near={c:[((inv@p)[:3],k) for p,k in rows] if inv is not None else [] for c,rows in viewer.items()}
         params=json.loads(json.dumps(v['fit']['params'] or {}))
+        if params.get('kind')=='lattice':  # its equipment: antenna, RRU or dish, from the detections on its box
+            cands=_candidates_in(db,m,EQUIPMENT_CLASSES,to_viewer)
+            for i,e in enumerate(params.get('equipment') or []):
+                cls,n=_nearest_class([g for g in v['fit']['geometry'] or [] if g.get('ref')==f'equipment[{i}]'] or [{'type':'box','center':[0,0,-1e9]}],cands)
+                e['class']=cls or e.get('class') or 'unknown';e['type']={'source':'photos' if cls else 'shape','detections':n}
         for key,(cls,tol) in PHOTO_CONFIRMS.items():
             for i,item in enumerate(params.get(key) or []):
                 members=[g for g in v['fit']['geometry'] or [] if g.get('ref')==f'{key}[{i}]']
@@ -1489,7 +1536,9 @@ def model_structures(model_id:int,db:Session=Depends(get_db)):
     ins=db.get(Inspection,m.inspection_id);fits=db.scalars(select(StructureFit).where(StructureFit.model_id==model_id).order_by(StructureFit.structure_id)).all()
     views=_confirm_by_photos(db,m,sorted((_fit_view(db,f) for f in fits),key=lambda v:v['structure']['label']))
     missing=[{'structure':to_dict(s),'previous':{'inspection_id':f.inspection_id,'model_id':f.model_id,'params':f.params}} for s,f in _not_found(db,ins.site_id,ins.id,[f.structure_id for f in fits])]
-    return {'model_id':model_id,'state':(m.quality or {}).get('structures_fit'),'structures':views,'not_found':missing}
+    sc=db.scalar(select(CadScene).where(CadScene.model_id==model_id))
+    scene=_classify_scene(db,m,{'version':sc.version,'source':sc.source,'frame':sc.frame,'members':sc.members,'stats':sc.stats}) if sc else None
+    return {'model_id':model_id,'state':(m.quality or {}).get('structures_fit'),'structures':views,'not_found':missing,'scene':scene}
 def _latest_fit(db,structure_id):
     fits=db.scalars(select(StructureFit).where(StructureFit.structure_id==structure_id)).all()
     return max(fits,key=lambda f:_survey_key(db,f)) if fits else None

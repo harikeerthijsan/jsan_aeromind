@@ -456,10 +456,11 @@ def register_assets(payload, progress=None):
     return [plain(c) for c in out]
 
 def fit_structures(payload, progress=None):
-    """payload: {'cloud': model file under RECON_DIR, 'seeds': [[x, y], ...] (model-local) | None, 'to_metric': 4x4 (photo models)}
-    -> {'fitter_version', 'structures'}"""
+    """payload: {'cloud': model file under RECON_DIR, 'seeds': [[x, y], ...] (model-local) | None, 'to_metric': 4x4 (photo models),
+    'tower_type': 'monopole' | 'lattice' | 'other'} -> {'fitter_version', 'structures', 'scene'}: the recognition layer for the type
+    (none for 'other') and the generic layer round the structures (app/cad_generic.py)."""
     import numpy as np
-    from . import structure_fit  # numpy + scipy: the worker has them, the Railway server does not
+    from . import structure_fit, lattice_fit, cad_generic  # numpy + scipy: the worker has them, the Railway server does not
     path = storage.fetch(reconstruct.RECON_DIR / payload['cloud'])
     if not path.is_file(): raise HTTPException(404, f"Point cloud {payload['cloud']} not found")
     progress and progress('fitting', 20, 'Reading the point cloud')
@@ -469,7 +470,16 @@ def fit_structures(payload, progress=None):
     colors = cloud['colors'] if cloud['colors'] is not None else np.full((len(P), 3), 128, np.uint8)  # grey: nothing counts as foliage
     progress and progress('fitting', 50, 'Fitting the structures')
     noisy = payload.get('to_metric') is not None  # photo-built: noisier than LiDAR
-    return {'fitter_version': structure_fit.FITTER_VERSION, 'structures': plain(structure_fit.fit(P, colors, payload.get('seeds'), noisy=noisy))}
+    kind = payload.get('tower_type') or 'monopole'
+    if kind == 'other':  # no recogniser: the generic layer round the tall things in the cloud
+        found, version = [], cad_generic.VERSION
+        bases = payload.get('seeds') or lattice_fit._find(np.asarray(P, float)[~structure_fit._foliage(colors)])
+    else:
+        fitter = lattice_fit if kind == 'lattice' else structure_fit
+        found, version = fitter.fit(P, colors, payload.get('seeds'), noisy=noisy), fitter.FITTER_VERSION; bases = [r['xy'] for r in found]
+    progress and progress('fitting', 80, 'Modelling the other shapes')
+    scene = cad_generic.generate(P, colors, bases, [g for r in found for g in r['geometry']])
+    return {'fitter_version': version, 'structures': plain(found), 'scene': plain(scene)}
 
 def plain(v):
     """numpy arrays/scalars inside dicts and lists -> JSON-friendly Python values."""
