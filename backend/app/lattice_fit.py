@@ -30,13 +30,21 @@ LEG_GATE_M = {False: 0.3, True: 0.4}   # a slice's leg position within this of t
                                 # a leg bends at a taper break (~0.2 m off one line), clutter round the foot is further
 LEG_CORE_M = 0.15              # noisy clouds: a leg's centre from its points this close to their first median
 LEG_R_MAX_M = 0.15             # a leg tube's radius at most (a circle fitted to its cross-section)
-HEAD_WIDER_M, HEAD_MIN_M = 0.5, 1.0   # the head: the outline 0.5 m wider than the body just below it, for 1 m or more
+HEAD_WIDER_M, HEAD_MIN_M = 0.4, 1.0   # the head: the outline 0.4 m wider than the body below it, for 1 m or more (the body's
+                                # outline wavers ~0.3 m at the panel joints)
 FACE_TOL_M = 0.15              # a face's points: this close to the plane through its two legs
 FACE_EDGE = 0.12               # ... and this share of the face width away from either leg
 HORIZ_FILL = 0.6               # a horizontal: a 5 cm row holding points across this share of the face
 PATTERN_TOL = 0.1              # a brace: points this close (share of the face) to its line in the panel's frame
 PATTERN_MIN = 0.3              # a pattern needs this share of the panel's points on its braces
 FACE_MIN_POINTS = 30
+PLATFORM_OUT_M = (0.25, 2.5)   # a platform: points this far outside the legs (from their circle round the axis) ...
+PLATFORM_COVER = 0.5           # ... all round at least this share of the way (36 sectors); 'ring' from RING_COVER
+RING_COVER = 0.8
+PLATFORM_MIN_Z_M = 3.0         # lower 'rings' are the compound round the foot (fence, cabinets: TWR-002)
+EQUIP_OUT_M = 0.25             # head equipment: points this far beyond the head frame (median radius over the sectors)
+EQUIP_LINK_M, EQUIP_MIN_POINTS, EQUIP_MIN_H_M, EQUIP_MIN_SIDE_M = 0.12, 60, 0.3, 0.12
+HEAD_FOOT_M = 0.15             # ... its foot: slices still this much wider than the body below
 BREAK_MIN_DEG = 1.0            # a section ends where the legs' direction changes by more than this
 BREAK_GAIN = 0.5               # ... and the break removes at least this share of the face-width misfit
 FAILED_BELOW, PARTIAL_BELOW = 0.4, 0.6   # shares of the legs' slices that show them (status)
@@ -143,7 +151,7 @@ def _gate(zs, pos, n, tol):
 
 def _head_start(X, H, top):
     """Where the head (antenna frame, platforms) starts: the lowest height above half the tower where the outline (98th
-    percentile of the distance from the slice's centre) stands HEAD_WIDER_M wider than anywhere in the 3 m below it, for
+    percentile of the distance from the slice's centre) stands HEAD_WIDER_M wider than anywhere 0.75-3 m below it, for
     at least HEAD_MIN_M. A tower only narrows going up, whatever its taper breaks; only a head widens it. None without."""
     zs, r = [], []
     for s in np.arange(.5, top, BODY_SLICE_M):
@@ -151,10 +159,12 @@ def _head_start(X, H, top):
         if m.sum() < 20: continue
         v = X[m] - np.median(X[m], 0); zs.append(s + BODY_SLICE_M / 2); r.append(float(np.percentile(np.hypot(*v.T), 98)))  # all points: a head's spread counts
     zs, r = np.array(zs), np.array(r); run = int(round(HEAD_MIN_M / BODY_SLICE_M))
-    below = np.array([r[(zs >= h - 3) & (zs < h - .25)].max() if ((zs >= h - 3) & (zs < h - .25)).any() else np.inf for h in zs])
+    below = np.array([r[(zs >= h - 3) & (zs < h - .75)].max() if ((zs >= h - 3) & (zs < h - .75)).any() else np.inf for h in zs])  # not the head's own foot
     wide = (r - below > HEAD_WIDER_M) & (zs >= top / 2)
     for i in range(len(zs) - run + 1):
-        if wide[i:i + run].all(): return float(zs[i] - BODY_SLICE_M / 2)
+        if wide[i:i + run].all():
+            while i > 0 and r[i - 1] - below[i - 1] > HEAD_FOOT_M: i -= 1  # down to the frame's foot, below the equipment
+            return float(zs[i] - BODY_SLICE_M / 2)
     return None
 
 
@@ -250,8 +260,11 @@ def fit_one(all_points, P, xy, noisy=False):
               'leg_lines': [{'bearing': round(float(np.degrees(np.arctan2(*(leg_at(k, 0.0) - c0))) % 360), 1), 'base': rel(leg_at(k, 0.0)), 'top': rel(leg_at(k, legs_top)), 'assumed_m': 0.0}
                             for k in range(n)],
               'sections': [{'z0': round(s0, 3), 'z1': round(s1, 3), 'face_w0': round(width(s0), 3), 'face_w1': round(width(s1), 3)} for s0, s1 in zip(edges[:-1], edges[1:])],
-              'panels': _panels(Q, z, leg_at, n, edges[-1]), 'platforms': [], 'head': None, 'equipment': [],
+              'panels': _panels(Q, z, leg_at, n, edges[-1]), 'platforms': _platforms(Q, z, leg_at, n, c0, slope, legs_top),
+              'head': None, 'equipment': [],
               'coverage': {'legs_seen_pct': round(100 * legs_seen), 'slices_with_all_legs_pct': round(100 * seen)}}
+    if head_z0:
+        params['head'], params['equipment'] = _head(Q, z, c0, slope, head_z0, top)
     notes = []
     if seen < LEAN_SEEN: notes.append('lean uncertain')
     if legs_seen < PARTIAL_BELOW: notes.append(f'only {legs_seen:.0%} of its legs show')
@@ -303,6 +316,53 @@ def _panels(Q, H, leg_at, n, legs_top):
         if not seen: continue
         out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'pattern': max(set(votes), key=lambda v: (votes.count(v), v != 'unknown')), 'faces_seen': seen, 'assumed': False})
     return out
+
+
+def _platforms(Q, H, leg_at, n, c0, slope, legs_top):
+    """Platforms and walkways: 10 cm layers whose points stand PLATFORM_OUT_M outside the legs' circle round the axis on
+    PLATFORM_COVER of the way round (a brace or an antenna covers a few sectors, a grating ring most). Shape 'ring' when
+    nearly all round, else 'partial'; width = how far it reaches beyond the legs."""
+    ax = c0 + np.outer(H, slope); v = Q[:, :2] - ax; r = np.hypot(*v.T); th = np.degrees(np.arctan2(v[:, 0], v[:, 1])) % 360
+    hl = np.minimum(H, legs_top); R = np.mean([np.linalg.norm(leg_at(k, hl) - (c0 + np.outer(hl, slope)), axis=1) for k in range(n)], 0)
+    out = (r - R > PLATFORM_OUT_M[0]) & (r - R < PLATFORM_OUT_M[1]); rows = []
+    for b in np.unique((H[out] / .1).astype(int)):
+        m = out & ((H / .1).astype(int) == b)
+        cover = len(np.unique((th[m] / 10).astype(int))) / 36
+        if cover >= PLATFORM_COVER and m.sum() >= 30: rows.append((b * .1 + .05, cover, float(np.percentile(r[m] - R[m], 90))))
+    plats = []
+    for z, cover, wdt in rows:
+        if plats and z - plats[-1]['zs'][-1] <= .3: p = plats[-1]; p['zs'].append(z); p['cover'] = max(p['cover'], cover); p['w'].append(wdt)
+        else: plats.append({'zs': [z], 'cover': cover, 'w': [wdt]})
+    return [{'z': round(float(np.median(p['zs'])), 3), 'shape': 'ring' if p['cover'] >= RING_COVER else 'partial', 'width': round(float(np.median(p['w'])), 3)}
+            for p in plats if PLATFORM_MIN_Z_M < p['zs'][0] < legs_top - .3]  # the head's own frame is the head's; low down: the compound
+
+
+def _head(Q, H, c0, slope, z0, top):
+    """The head frame (z0 to the top, its width) and the equipment on it: clusters of points EQUIP_OUT_M beyond the frame
+    (median over 10-degree sectors of each sector's median distance from the axis), each with its bearing, height range, size and distance.
+    Their class comes from the photo detections, on reading (app/main.py); here 'unknown'."""
+    from scipy.spatial import cKDTree
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse import coo_matrix
+    m = H >= z0 - .2; P3 = np.c_[Q[m, :2], H[m]]; v = P3[:, :2] - (c0 + np.outer(P3[:, 2], slope)); r = np.hypot(*v.T)
+    sec = (np.degrees(np.arctan2(v[:, 0], v[:, 1])) % 360 / 10).astype(int)  # the frame: per 10-degree sector, then the median of
+    frame = float(np.median([np.median(r[sec == k]) for k in np.unique(sec)]))  # the sectors (equipment fills only a few)
+    head = {'z0': round(float(z0), 3), 'z1': round(float(top), 3), 'width': round(2 * frame, 3)}
+    far = r > frame + EQUIP_OUT_M; E = P3[far]; ve = v[far]
+    if len(E) < EQUIP_MIN_POINTS: return head, []
+    pairs = cKDTree(E).query_pairs(EQUIP_LINK_M, output_type='ndarray')
+    _, lab = connected_components(coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(E), len(E))), directed=False)
+    out = []
+    for k in np.unique(lab):
+        q = lab == k
+        if q.sum() < EQUIP_MIN_POINTS or not EQUIP_MIN_H_M <= np.ptp(E[q, 2]) < .9 * (top - z0): continue  # all the head's height: its frame
+        b = float(np.degrees(np.angle(np.exp(1j * np.arctan2(ve[q, 0], ve[q, 1])).mean())) % 360)
+        u = np.array([np.sin(np.radians(b)), np.cos(np.radians(b))]); t = np.array([u[1], -u[0]]); al, ac = ve[q] @ u, ve[q] @ t
+        if min(np.ptp(np.percentile(ac, [2, 98])), np.ptp(np.percentile(al, [2, 98]))) < EQUIP_MIN_SIDE_M: continue  # a frame post or a brace
+        out.append({'class': 'unknown', 'bearing': round(b, 1), 'z0': round(float(np.percentile(E[q, 2], 1)), 3), 'z1': round(float(np.percentile(E[q, 2], 99)), 3),
+                    'size': [round(float(np.ptp(np.percentile(ac, [2, 98]))), 3), round(float(np.ptp(np.percentile(al, [2, 98]))), 3), round(float(np.ptp(np.percentile(E[q, 2], [1, 99]))), 3)],
+                    'distance': round(float(np.median(al)), 3)})
+    return head, sorted(out, key=lambda e: (e['z0'] // 1, e['bearing']))
 
 
 def _members(params, c0, ground, leg_at, edges, n):

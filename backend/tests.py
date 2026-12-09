@@ -2584,3 +2584,16 @@ def test_lattice_fit_panels_and_patterns():
         assert all(min(abs(x['z0'] - w) for w in want) < .15 for x in P)
         named = [x['pattern'] for x in P]; assert named.count(pattern) >= .8 * len(named), (pattern, named)
         assert all(x['faces_seen'] == 3 and not x['assumed'] for x in P)
+
+def test_lattice_fit_platforms_head_and_equipment():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    ants = [(30, 24.5, 26.5), (150, 24.5, 26.5), (270, 24.5, 26.5)]
+    r = lf.fit(*_lattice_tower(np.random.default_rng(80), platform=(16.0, .6), head=(24.0, 27.0, 2.0), antennas=ants), seeds=[(0, 0)])[0]; p = r['params']
+    assert r['status'] == 'ok' and abs(p['height'] - 27.0) < .05
+    assert len(p['platforms']) == 1 and abs(p['platforms'][0]['z'] - 16.0) < .1 and p['platforms'][0]['shape'] == 'ring'
+    assert p['head'] and abs(p['head']['z0'] - 24.0) < .4 and abs(p['head']['z1'] - 27.0) < .1
+    E = sorted(p['equipment'], key=lambda e: e['bearing']); assert len(E) == 3
+    for e, (b, z0, z1) in zip(E, ants):
+        assert abs((e['bearing'] - b + 180) % 360 - 180) < 5 and abs(e['z0'] - z0) < .15 and abs(e['z1'] - z1) < .15 and e['class'] == 'unknown'
+    assert abs(p['sections'][-1]['z1'] - 24.0) < .4  # the legs end where the head starts
