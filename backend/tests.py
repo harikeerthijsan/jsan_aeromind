@@ -2597,3 +2597,15 @@ def test_lattice_fit_platforms_head_and_equipment():
     for e, (b, z0, z1) in zip(E, ants):
         assert abs((e['bearing'] - b + 180) % 360 - 180) < 5 and abs(e['z0'] - z0) < .15 and abs(e['z1'] - z1) < .15 and e['class'] == 'unknown'
     assert abs(p['sections'][-1]['z1'] - 24.0) < .4  # the legs end where the head starts
+
+def test_lattice_fit_assumed_parts_and_non_lattice():
+    np = pytest.importorskip('numpy'); pytest.importorskip('scipy')
+    from app import lattice_fit as lf
+    r = lf.fit(*_lattice_tower(np.random.default_rng(90), hide=[('leg', 0, 6.0, 9.0), ('face', 1, 5.4, 7.6)]), seeds=[(0, 0)])[0]; p = r['params']
+    L = p['leg_lines']; assert abs(L[0]['assumed_m'] - 3.0) < .6 and L[1]['assumed_m'] < .6
+    assert abs(p['sections'][0]['face_w0'] - 3.4) < .03  # a hidden stretch does not bend the leg
+    hid = [g for g in r['geometry'] if g['ref'] == 'leg_lines[0]' and g.get('assumed')]
+    assert hid and all(5.5 < min(g['p0'][2], g['p1'][2]) and max(g['p0'][2], g['p1'][2]) < 9.5 for g in hid)
+    pan = min(p['panels'], key=lambda x: abs(x['z0'] - 5.3)); assert pan['faces_seen'] == 2 and pan['assumed'] and pan['pattern'] == 'X'
+    r = lf.fit(*_pole_cloud(np.random.default_rng(91)), seeds=[(0, 0)])[0]
+    assert r['status'] == 'failed' and 'not a lattice tower' in r['note']

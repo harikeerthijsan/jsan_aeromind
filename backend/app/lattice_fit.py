@@ -22,12 +22,14 @@ BODY_SLICE_M = 0.5             # slices for finding the legs' bearings
 OUTER = 0.75                   # an outer point: at least this share of its slice's radius (98th percentile)
 LEG_WINDOW_DEG = 15            # a leg's bearing window when counting outer points
 LEG_POPULATED = 0.08           # every leg holds at least this share of the outer points (else not that many legs)
+LEG_CONTRAST = 2.0             # ... and together at least twice what they would hold round an even, round outline
 LEG_SECTOR_DEG = 25            # in a slice, a leg's points: within this of its bearing ...
 LEG_OUTER = 0.8                # ... and among the outermost there (percentile of the sector's radii)
 LEG_MIN_POINTS = 8
 LEG_NEAR_M = 0.25              # a leg's own points: this close to its first line (its tube, not the braces beyond)
-LEG_GATE_M = {False: 0.3, True: 0.4}   # a slice's leg position within this of the leg's straight line (LiDAR, photos): loose,
-                                # a leg bends at a taper break (~0.2 m off one line), clutter round the foot is further
+LEG_GATE_M = {False: 0.2, True: 0.3}   # a slice's leg position within this of the leg's curve (LiDAR, photos): clutter round the
+                                # foot and brace stubs are further
+CURVE_MAX = 0.005              # ... a gentle one (m per m^2): a taper break, not an arc
 LEG_CORE_M = 0.15              # noisy clouds: a leg's centre from its points this close to their first median
 LEG_R_MAX_M = 0.15             # a leg tube's radius at most (a circle fitted to its cross-section)
 HEAD_WIDER_M, HEAD_MIN_M = 0.4, 1.0   # the head: the outline 0.4 m wider than the body below it, for 1 m or more (the body's
@@ -38,6 +40,7 @@ HORIZ_FILL = 0.6               # a horizontal: a 5 cm row holding points across 
 PATTERN_TOL = 0.1              # a brace: points this close (share of the face) to its line in the panel's frame
 PATTERN_MIN = 0.3              # a pattern needs this share of the panel's points on its braces
 FACE_MIN_POINTS = 30
+GAP_MIN_M = 0.5                # a leg's stretch without points shorter than this is just a sparse bit, not assumed
 PLATFORM_OUT_M = (0.25, 2.5)   # a platform: points this far outside the legs (from their circle round the axis) ...
 PLATFORM_COVER = 0.5           # ... all round at least this share of the way (36 sectors); 'ring' from RING_COVER
 RING_COVER = 0.8
@@ -108,7 +111,8 @@ def _bearings(X, H, z0, z1):
         step = 360 // n; win = np.arange(-LEG_WINDOW_DEG, LEG_WINDOW_DEG + 1)
         mass = np.array([[hist[(o + k * step + win) % 360].sum() for k in range(n)] for o in range(step)])
         o = int(np.argmax(mass.sum(1))); got = mass[o]
-        if got.min() >= LEG_POPULATED * got.sum() and got.sum() > best[2]: best = (n, o, got.sum())
+        even = n * len(win) / 360 * hist.sum()  # what the windows would hold were the outline round (a monopole, a chimney)
+        if got.min() >= LEG_POPULATED * got.sum() and got.sum() >= LEG_CONTRAST * even and got.sum() > best[2]: best = (n, o, got.sum())
     n, o, _ = best
     if not n: return 0, None
     sel = np.abs((th - o + 180) % 360 - 180) <= LEG_WINDOW_DEG  # the first leg's bearing: circular mean of its window
@@ -132,20 +136,23 @@ def _leg_points(X, H, z0, z1, n, b0):
 
 
 def _gate(zs, pos, n, tol):
-    """Each leg is straight: the line (z -> x, y) most of its slices agree with, within tol (RANSAC, fixed draws); slices
-    off it are not that leg (NaN): clutter round the foot, a brace or platform taken for it."""
+    """Each leg is a straight line, or two at a taper break: a gentle curve (quadratic in z) most of its slices agree with,
+    within tol (RANSAC on three slices, fixed draws); slices off it are not that leg (NaN): clutter round the foot, a brace
+    or platform taken for it. A single straight line would reject a tapered foot when the upper section holds more slices."""
     out = pos.copy(); rng = np.random.default_rng(7)
     for k in range(n):
         ok = np.flatnonzero(np.isfinite(pos[:, k, 0]))
-        if len(ok) < 4: continue
+        if len(ok) < 6: continue
         Z, Y = zs[ok], pos[ok, k]; best = None
-        for i, j in rng.integers(0, len(ok), (300, 2)):
-            if abs(Z[j] - Z[i]) < 1.0: continue
-            sl = (Y[j] - Y[i]) / (Z[j] - Z[i]); inl = np.linalg.norm(Y - (Y[i] + np.outer(Z - Z[i], sl)), axis=1) < tol
+        for idx in rng.integers(0, len(ok), (400, 3)):
+            if np.ptp(Z[idx]) < 2.0 or len(set(idx)) < 3: continue
+            cx, cy = np.polyfit(Z[idx], Y[idx, 0], 2), np.polyfit(Z[idx], Y[idx, 1], 2)
+            if abs(cx[0]) > CURVE_MAX or abs(cy[0]) > CURVE_MAX: continue  # a leg bends at a break, it does not arc
+            inl = np.hypot(Y[:, 0] - np.polyval(cx, Z), Y[:, 1] - np.polyval(cy, Z)) < tol
             if best is None or inl.sum() > best.sum(): best = inl
-        if best is None: continue
-        (sx, ix), (sy, iy) = _line(Z[best], Y[best, 0]), _line(Z[best], Y[best, 1])  # refined on the agreeing slices
-        far = np.linalg.norm(Y - np.c_[ix + sx * Z, iy + sy * Z], axis=1) >= tol; out[ok[far], k] = np.nan
+        if best is None or best.sum() < 3: continue
+        cx, cy = np.polyfit(Z[best], Y[best, 0], 2), np.polyfit(Z[best], Y[best, 1], 2)  # refined on the agreeing slices
+        far = np.hypot(Y[:, 0] - np.polyval(cx, Z), Y[:, 1] - np.polyval(cy, Z)) >= tol; out[ok[far], k] = np.nan
     return out
 
 
@@ -247,6 +254,7 @@ def fit_one(all_points, P, xy, noisy=False):
         h = np.asarray(h, float); i = np.clip(np.searchsorted(edges, h, side='right') - 1, 0, len(lines) - 1)
         sl = np.array([lines[j][k][0] for j in range(len(lines))]); ic = np.array([lines[j][k][1] for j in range(len(lines))])
         return ic[i] + sl[i] * h[..., None]
+    gaps = [_gaps(zs, pos[:, k, 0], legs_top) for k in range(n)]  # stretches of each leg without points: drawn as assumed
     cen = np.array([np.mean([leg_at(k, h) for k in range(n)], 0) for h in zs])  # axis: the legs' centroid
     (ax_s, ax_i), (ay_s, ay_i) = _line(zs[inb], cen[inb, 0]), _line(zs[inb], cen[inb, 1]); slope = np.array([ax_s, ay_s]); c0 = np.array([ax_i, ay_i])
     ang = lambda h: np.degrees(np.arctan2(*(leg_at(0, h) - (c0 + slope * h))))
@@ -257,7 +265,7 @@ def fit_one(all_points, P, xy, noisy=False):
     params = {'kind': 'lattice', 'height': round(top, 3), 'legs': n,
               'lean': {'mm_per_m': round(lean, 2), 'direction_deg': round(_bearing(slope), 1), 'uncertain': bool(seen < LEAN_SEEN)},
               'twist_deg': round(twist, 1),
-              'leg_lines': [{'bearing': round(float(np.degrees(np.arctan2(*(leg_at(k, 0.0) - c0))) % 360), 1), 'base': rel(leg_at(k, 0.0)), 'top': rel(leg_at(k, legs_top)), 'assumed_m': 0.0}
+              'leg_lines': [{'bearing': round(float(np.degrees(np.arctan2(*(leg_at(k, 0.0) - c0))) % 360), 1), 'base': rel(leg_at(k, 0.0)), 'top': rel(leg_at(k, legs_top)), 'assumed_m': round(sum(b - a for a, b in gaps[k]), 2), 'assumed': [[round(a, 2), round(b, 2)] for a, b in gaps[k]]}
                             for k in range(n)],
               'sections': [{'z0': round(s0, 3), 'z1': round(s1, 3), 'face_w0': round(width(s0), 3), 'face_w1': round(width(s1), 3)} for s0, s1 in zip(edges[:-1], edges[1:])],
               'panels': _panels(Q, z, leg_at, n, edges[-1]), 'platforms': _platforms(Q, z, leg_at, n, c0, slope, legs_top),
@@ -271,7 +279,7 @@ def fit_one(all_points, P, xy, noisy=False):
     base = c0
     return {'xy': [round(float(base[0]), 4), round(float(base[1]), 4)], 'ground_z': round(ground, 4), 'kind': 'lattice',
             'status': 'partial' if legs_seen < PARTIAL_BELOW else 'ok', 'note': '; '.join(notes) or None, 'params': params,
-            'geometry': _members(params, c0, ground, leg_at, edges, n)}
+            'geometry': _members(params, c0, ground, leg_at, edges, n, gaps)}
 
 
 def _face_points(Q, H, leg_at, n, k):
@@ -313,8 +321,10 @@ def _panels(Q, H, leg_at, n, legs_top):
             d1, d2, k1, k2 = near(tt), near(1 - tt), near(np.abs(2 * tt - 1)), near(1 - np.abs(2 * tt - 1))
             score = {'X': d1 + d2 if min(d1, d2) >= PATTERN_MIN / 2 else 0, 'diagonal': max(d1, d2) if min(d1, d2) < PATTERN_MIN / 2 else 0, 'K': max(k1, k2)}
             best = max(score, key=score.get); votes.append(best if score[best] >= PATTERN_MIN else 'unknown')
-        if not seen: continue
-        out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'pattern': max(set(votes), key=lambda v: (votes.count(v), v != 'unknown')), 'faces_seen': seen, 'assumed': False})
+        out.append({'z0': round(z0, 3), 'z1': round(z1, 3), 'faces_seen': seen, 'assumed': seen < n,  # an unseen face: like the seen ones
+                    'pattern': max(set(votes), key=lambda v: (votes.count(v), v != 'unknown')) if votes else None})
+    for i, x in enumerate(out):  # a panel no face of which shows: the pattern of its neighbours
+        if x['pattern'] is None: x['pattern'] = next((y['pattern'] for y in out[i - 1::-1] + out[i + 1:] if y['pattern']), 'unknown') if i else next((y['pattern'] for y in out[1:] if y['pattern']), 'unknown')
     return out
 
 
@@ -365,12 +375,26 @@ def _head(Q, H, c0, slope, z0, top):
     return head, sorted(out, key=lambda e: (e['z0'] // 1, e['bearing']))
 
 
-def _members(params, c0, ground, leg_at, edges, n):
-    """CAD members in the cloud's local metres, each naming the params item it draws ('ref'): legs as tubes per section."""
+def _gaps(zs, x, legs_top):
+    """A leg's stretches without points (slices where it was not found, merged; at least GAP_MIN_M): [(z0, z1)]."""
+    miss = ~np.isfinite(x) & (zs < legs_top); out = []
+    for i in np.flatnonzero(miss):
+        a, b = zs[i] - SLICE_M / 2, zs[i] + SLICE_M / 2
+        if out and a - out[-1][1] < 1e-6: out[-1][1] = b
+        else: out.append([a, b])
+    if out and out[0][0] <= zs[0] - SLICE_M / 2 + 1e-6: out[0][0] = 0.0  # down to the ground
+    return [(float(a), float(min(b, legs_top))) for a, b in out if b - a >= GAP_MIN_M]
+
+
+def _members(params, c0, ground, leg_at, edges, n, gaps=None):
+    """CAD members in the cloud's local metres, each naming the params item it draws ('ref'): legs as tubes per section,
+    split where they were not seen (those pieces 'assumed': drawn differently, never compared)."""
     G = []
     for k in range(n):
-        for s0, s1 in zip(edges[:-1], edges[1:]):
-            p0, p1 = leg_at(k, s0), leg_at(k, s1)
+        cuts = sorted({*edges, *(z for g in (gaps or [[]] * n)[k] for z in g)})
+        for s0, s1 in zip(cuts[:-1], cuts[1:]):
+            if s1 - s0 < 1e-3: continue
+            p0, p1 = leg_at(k, s0), leg_at(k, s1); hid = any(a <= s0 + 1e-6 and s1 <= b + 1e-6 for a, b in (gaps or [[]] * n)[k])
             G.append({'type': 'frustum', 'ref': f'leg_lines[{k}]', 'p0': [round(float(p0[0]), 4), round(float(p0[1]), 4), round(ground + s0, 4)],
-                      'p1': [round(float(p1[0]), 4), round(float(p1[1]), 4), round(ground + s1, 4)], 'r0': .06, 'r1': .06})
+                      'p1': [round(float(p1[0]), 4), round(float(p1[1]), 4), round(ground + s1, 4)], 'r0': .06, 'r1': .06, **({'assumed': True} if hid else {})})
     return G
