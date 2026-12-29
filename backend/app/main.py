@@ -280,8 +280,14 @@ def detector_info():
     return detector.info(load=True)
 @app.get('/api/v1/dashboard')
 def dashboard(db:Session=Depends(get_db)):
-    issues=db.scalar(select(func.count()).select_from(Annotation).where(Annotation.condition_grade.in_(['Fair','Poor','Critical'])))
-    return {'approved_images':db.scalar(select(func.count()).select_from(ImageReview)),'observed_items':db.scalar(select(func.count()).select_from(Annotation)),'items_with_defects':issues,'sites':db.scalar(select(func.count()).select_from(Site)), 'inspections':db.scalar(select(func.count()).select_from(Inspection)), 'assets':db.scalar(select(func.count()).select_from(Asset)), 'defects':db.scalar(select(func.count()).select_from(Defect)), 'qa_pending':db.scalar(select(func.count()).select_from(Defect).where(Defect.review_status=='pending'))}
+    n=lambda m,*where:select(func.count()).select_from(m).where(*where).scalar_subquery()
+    counts={'approved_images':n(ImageReview),'observed_items':n(Annotation),'items_with_defects':n(Annotation,Annotation.condition_grade.in_(['Fair','Poor','Critical'])),
+            'sites':n(Site),'inspections':n(Inspection),'assets':n(Asset),'defects':n(Defect),'qa_pending':n(Defect,Defect.review_status=='pending')}
+    return dict(db.execute(select(*(q.label(k) for k,q in counts.items()))).mappings().one())  # one query, not eight
+@app.get('/api/v1/workspace')
+def workspace(db:Session=Depends(get_db)):
+    """The lists every page of the web app starts from, in one request (they were six at once per person opening the app)."""
+    return fast_json({'sites':sites(db),'inspections':inspections(None,db),'assets':assets(None,db),'defects':defects(db),'jobs':jobs(db),'stats':dashboard(db)})
 @app.get('/api/v1/sites')
 def sites(db:Session=Depends(get_db)): return [to_dict(x) for x in db.scalars(select(Site).order_by(Site.id)).all()]
 @app.post('/api/v1/sites',status_code=201)
@@ -433,9 +439,11 @@ def prepare_thumbnails(inspection_id:int,_:object=Depends(auth.require_admin)):
     todo=[(i,k) for i,k in rows if not all((THUMB_DIR/f'{i}_{s}.jpg').is_file() for s in THUMB_SIZES)]
     for i,k in todo:_thumb_pool.submit(_prepare_thumbs,i,k)
     return {'photos':len(rows),'queued':len(todo)}
-def _cover(db,inspection_id):
-    """First photo of an inspection in capture order: the picture shown on its cards."""
-    return db.scalar(select(Media.id).where(Media.inspection_id==inspection_id,Media.parent_media_id.is_(None),Media.content_type.like('image/%')).order_by(func.lower(Media.filename),Media.id).limit(1))
+def _covers(db):
+    """inspection -> its first photo in capture order, the picture shown on its cards; one query for all."""
+    rank=func.row_number().over(partition_by=Media.inspection_id,order_by=(func.lower(Media.filename),Media.id)).label('rank')
+    q=select(Media.id,Media.inspection_id,rank).where(Media.parent_media_id.is_(None),Media.content_type.like('image/%')).subquery()
+    return {i:m for m,i in db.execute(select(q.c.id,q.c.inspection_id).where(q.c.rank==1))}
 def _workflow(db,x):
     """Where one inspection stands: upload -> detection -> QC -> condition -> 3D model -> 3D boxes, each with a 0..1 completion."""
     cnt=lambda q:db.scalar(q) or 0
@@ -468,16 +476,17 @@ def overview(days:int=Query(90,ge=7,le=366),db:Session=Depends(get_db)):
         if d and (k:=day(d).isoformat()) in activity:activity[k]['inspections']+=1
     for d in db.scalars(select(Model3D.created_at).where(Model3D.status=='completed')):
         if d and (k:=day(d).isoformat()) in activity:activity[k]['models']+=1
-    sites=sites_overview(db)
+    sites=sites_overview(db);covers=_covers(db)
+    newest=db.scalars(select(Inspection).order_by(Inspection.created_at.desc(),Inspection.id.desc())).all()
     for st in sites:
-        last=db.scalar(select(Inspection).where(Inspection.site_id==st['id']).order_by(Inspection.created_at.desc(),Inspection.id.desc()))
-        st['cover_media_id']=next((c for i in db.scalars(select(Inspection.id).where(Inspection.site_id==st['id']).order_by(Inspection.created_at.desc(),Inspection.id.desc())) if (c:=_cover(db,i))),None)
-        st['last_inspection']={'id':last.id,'label':last.label} if last else None
-    latest=next((i for i in db.scalars(select(Inspection).order_by(Inspection.created_at.desc(),Inspection.id.desc())) if _cover(db,i.id)),None)
+        own=[i for i in newest if i.site_id==st['id']]
+        st['cover_media_id']=next((covers[i.id] for i in own if i.id in covers),None)
+        st['last_inspection']={'id':own[0].id,'label':own[0].label} if own else None
+    latest=next((i for i in newest if i.id in covers),None)
     latest_out=None
     if latest:
         site=db.get(Site,latest.site_id)
-        latest_out=to_dict(latest)|{'site':{'id':site.id,'code':site.code,'name':site.name} if site else None,'cover_media_id':_cover(db,latest.id)}|_workflow(db,latest)
+        latest_out=to_dict(latest)|{'site':{'id':site.id,'code':site.code,'name':site.name} if site else None,'cover_media_id':covers[latest.id]}|_workflow(db,latest)
     jobs=[]
     for j,i,st in db.execute(select(Job,Inspection,Site).join(Inspection,Inspection.id==Job.inspection_id).join(Site,Site.id==Inspection.site_id).order_by(Job.id.desc()).limit(25)):
         jobs.append({'id':j.id,'kind':j.kind,'status':j.status,'stage':j.stage,'progress':j.progress,'detail':j.detail,'inspection':{'id':i.id,'label':i.label},'site':{'id':st.id,'code':st.code}})

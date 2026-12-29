@@ -1195,6 +1195,23 @@ def test_chunked_upload_local_and_bucket(monkeypatch):
         m = client.post(f"/api/v1/chunked-uploads/{v['upload_id']}/complete").json()
         assert m['content_type'] == 'video/mp4' and fake.o['uploads/' + m['storage_key']] == data
 
+def test_workspace_is_the_six_lists_in_one_answer():
+    from sqlalchemy import event
+    from app.database import engine
+    with TestClient(app) as client:
+        for label in ('first', 'second', 'third'):
+            i = client.post('/api/v1/inspections', json={'site_id': 2, 'label': label}).json()['id']
+            for name in ('Z.jpg', 'b.jpg', 'A.jpg'): client.post(f'/api/v1/inspections/{i}/media', files={'file': (name, b'\xff\xd8\xff\xd9', 'image/jpeg')})
+        w = client.get('/api/v1/workspace').json()
+        for k, path in (('sites', 'sites'), ('inspections', 'inspections'), ('assets', 'assets'), ('defects', 'defects'), ('jobs', 'jobs'), ('stats', 'dashboard')):
+            assert w[k] == client.get(f'/api/v1/{path}').json(), k
+        n = []; count = lambda *a: n.append(1); event.listen(engine, 'before_cursor_execute', count)
+        try: o = client.get('/api/v1/overview').json(); first = len(n)
+        finally: event.remove(engine, 'before_cursor_execute', count)
+        site = next(s for s in o['sites'] if s['id'] == 2); media = client.get(f'/api/v1/inspections/{i}/media').json()
+        assert site['last_inspection']['id'] == i and site['cover_media_id'] == next(m['id'] for m in media if m['filename'] == 'A.jpg')
+        assert o['latest']['id'] == i and first < 40  # not one query per inspection
+
 def test_web_app_files_are_cached_by_name(tmp_path):
     """Hashed files are cached for good; the page itself never; a file of an earlier deployment is a 404, not index.html."""
     import os, subprocess, sys
