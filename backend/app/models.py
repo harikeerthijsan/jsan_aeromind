@@ -323,3 +323,34 @@ class DetectionClass(Base):
     name: Mapped[str] = mapped_column(String(100), unique=True)
     created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ServerSetting(Base):
+    # Values every server process must agree on (e.g. the key that signs point cloud links)
+    __tablename__ = 'server_settings'
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+class ChunkedUpload(Base):
+    # A large upload in progress: its parts may arrive at different server processes
+    __tablename__ = 'chunked_uploads'
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    inspection_id: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(16))  # media | pointcloud
+    name: Mapped[str] = mapped_column(String(255))
+    ext: Mapped[str] = mapped_column(String(255))
+    key: Mapped[str] = mapped_column(Text)
+    size: Mapped[int] = mapped_column(BigInteger)
+    content_type: Mapped[str] = mapped_column(String(255), default='')
+    s3_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    s3_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parts: Mapped[int] = mapped_column(Integer)
+    part_size: Mapped[int] = mapped_column(Integer)
+    completed: Mapped[bool] = mapped_column(Boolean, default=False)  # assembled in the bucket
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class ChunkedPart(Base):
+    __tablename__ = 'chunked_parts'
+    upload_id: Mapped[str] = mapped_column(ForeignKey('chunked_uploads.id'), primary_key=True)
+    number: Mapped[int] = mapped_column(Integer, primary_key=True)
+    etag: Mapped[str | None] = mapped_column(Text, nullable=True)
+    digest: Mapped[str] = mapped_column(String(64))

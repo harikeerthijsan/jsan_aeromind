@@ -1184,7 +1184,7 @@ def test_chunked_upload_local_and_bucket(monkeypatch):
         assert x['role'] == 'cloud' and x['size_bytes'] == 10 and (ROOT / x['storage_key']).read_bytes() == data
         assert client.post(f"/api/v1/chunked-uploads/{s['upload_id']}/complete").status_code == 404  # session is gone
         # cancel removes the partial file
-        c = start().json(); put(c['upload_id'], 1, b'0123'); key = main._chunked[c['upload_id']]['key']
+        c = start().json(); put(c['upload_id'], 1, b'0123'); key = main._chunked_get(c['upload_id']).key
         assert client.delete(f"/api/v1/chunked-uploads/{c['upload_id']}").status_code == 204 and not (ROOT / key).exists()
         # with a bucket: S3 multipart upload, a video becomes a Media row
         fake = _FakeS3()
@@ -1194,6 +1194,22 @@ def test_chunked_upload_local_and_bucket(monkeypatch):
         for n, b in ((2, b'4567'), (1, b'0123'), (3, b'89')): assert put(v['upload_id'], n, b).status_code == 200
         m = client.post(f"/api/v1/chunked-uploads/{v['upload_id']}/complete").json()
         assert m['content_type'] == 'video/mp4' and fake.o['uploads/' + m['storage_key']] == data
+
+def test_server_processes_share_state():
+    """Nothing a later request needs may live in one process: a second process sees the upload and signs the same links."""
+    import subprocess, sys
+    from app import main, procs
+    with TestClient(app) as client:
+        ins = client.post('/api/v1/inspections', json={'site_id': 1, 'label': 'procs'}).json()['id']
+        up = client.post(f'/api/v1/inspections/{ins}/chunked-uploads', json={'kind': 'pointcloud', 'filename': 's.xyz', 'size': 4}).json()['upload_id']
+        assert procs.leader()
+        code = f"from app import main, procs; print(main._chunked_get({up!r}).name, main._copc_sig(1, 2), procs.leader())"
+        out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, cwd=Path(__file__).parent)
+        assert out.stdout.split() == ['s.xyz', main._copc_sig(1, 2), 'False'], out.stdout + out.stderr
+        assert client.put(f'/api/v1/chunked-uploads/{up}/parts/1', content=b'abcd').status_code == 200
+        assert client.put(f'/api/v1/chunked-uploads/{up}/parts/1', content=b'abcd').status_code == 200  # a retried part
+        assert client.post(f'/api/v1/chunked-uploads/{up}/complete').status_code == 201
+        assert client.put(f'/api/v1/chunked-uploads/{up}/parts/1', content=b'abcd').status_code == 404
 
 def test_file_sizes_over_2_gb_fit():
     from sqlalchemy import BigInteger

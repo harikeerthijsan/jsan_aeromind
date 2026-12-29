@@ -3,6 +3,7 @@ from urllib.parse import quote
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from contextlib import asynccontextmanager
+import datetime as dt
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, BackgroundTasks, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, FileResponse, JSONResponse
@@ -12,10 +13,11 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
-from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, now
-from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training
+from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, now
+from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training, procs
 from . import classes as fixed_classes  # the fixed class list (class ids)
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
 from . import auth
@@ -69,6 +71,11 @@ def import_snapshot():
     finally:tmp.unlink(missing_ok=True)
 @asynccontextmanager
 async def lifespan(app):
+    if not gpu.REMOTE and int(os.getenv('WEB_CONCURRENCY') or 1)>1:raise RuntimeError('WEB_CONCURRENCY above 1 needs GPU_WORKER=remote: jobs run inside the server process otherwise')
+    with procs.one_at_a_time(engine):prepare_database()
+    start_housekeeping()
+    yield
+def prepare_database():
     Base.metadata.create_all(engine);add_missing_columns();import_snapshot()
     with SessionLocal() as db:
         if not gpu.REMOTE:  # jobs run in-process, so anything still active at startup was cut off by a restart/reload
@@ -77,9 +84,11 @@ async def lifespan(app):
             db.execute(update(TrainingRun).where(TrainingRun.status.in_(['queued','running','cancelling'])).values(status='failed',detail='Interrupted by server restart; start the training again.'));db.commit()
         if os.getenv('ENABLE_DEMO_SEED','true').lower()=='true': seed(db)
         auth.seed_users(db);fixed_classes.seed(db)
-    if storage.enabled():  # the reference library is small and listed (not just opened), so keep a full copy
+    _signing_key()
+def start_housekeeping():
+    if storage.enabled() and procs.leader():  # one process per machine: they share the disk. The reference library is small and listed (not just opened), so keep a full copy
         threading.Thread(target=lambda:storage.fetch_tree(vendor.VENDOR_REFERENCE_DIR),daemon=True).start()
-    if os.getenv('MEDIA_LAYOUT_MIGRATION','').lower()=='apply':  # one-time: legacy flat media keys -> sites/<tower>/inspections/...
+    if os.getenv('MEDIA_LAYOUT_MIGRATION','').lower()=='apply' and procs.leader():  # one-time: legacy flat media keys -> sites/<tower>/inspections/...
         def relayout():
             from . import migrate
             try:print('media layout migration:',migrate.media_layout(apply=True,delete_old=True),flush=True)
@@ -88,11 +97,11 @@ async def lifespan(app):
     if storage.bucket_only():  # bucket mode: local files are a cache, trimmed to STORAGE_CACHE_GB every 10 minutes
         def trimmer():
             while True:
-                try:storage.trim_cache()
+                try:
+                    if procs.leader():storage.trim_cache()
                 except Exception as e:print('cache trim failed:',e,flush=True)
                 time.sleep(600)
         threading.Thread(target=trimmer,daemon=True).start()
-    yield
 
 app=FastAPI(title='AeroMind API',version='0.1.0',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http://localhost:5173').split(','),allow_methods=['*'],allow_headers=['*'],allow_credentials=True,
@@ -362,7 +371,9 @@ def _build_thumbs(media_id:int,key:str,w:int=THUMB_SIZES[-1]):
     if all((THUMB_DIR/f'{media_id}_{s}.jpg').is_file() or _thumbs_from_bucket(media_id,s) for s in {w,*THUMB_SIZES}):return
     src=ROOT/key;was_here=src.is_file();storage.fetch(src)
     if not src.is_file():raise HTTPException(404,'Image file not found')
-    try:_make_thumbs(media_id,src,w)
+    try:
+        try:_make_thumbs(media_id,src,w)
+        except FileNotFoundError:storage.fetch(src);_make_thumbs(media_id,src,w)  # another process finished with the same original and removed it
     finally:
         if not was_here and storage.bucket_only():src.unlink(missing_ok=True)
 from concurrent.futures import ThreadPoolExecutor
@@ -552,7 +563,25 @@ async def upload_pointcloud(inspection_id:int,background:BackgroundTasks,file:Up
         target.unlink(missing_ok=True);raise
 # ---------- chunked uploads: large files arrive in parts so every request stays far below the proxy's 300 s limit ----------
 UPLOAD_PART=int(os.getenv('UPLOAD_PART_BYTES',str(32*1024*1024)))
-_chunked:dict[str,dict]={}
+# Uploads in progress are rows (ChunkedUpload, ChunkedPart), not variables: the parts reach different server processes.
+def _chunked_get(uid):
+    with SessionLocal() as db:s=db.get(ChunkedUpload,uid)
+    if not s:raise HTTPException(404,'Upload session not found; start the upload again')
+    return s
+def _chunked_claim(db,uid):
+    """Delete the rows (not committed). False when another request already finished or cancelled this upload."""
+    db.execute(select(ChunkedUpload.id).where(ChunkedUpload.id==uid).with_for_update())  # a part arriving now waits, then finds the upload gone
+    db.execute(delete(ChunkedPart).where(ChunkedPart.upload_id==uid))
+    return db.execute(delete(ChunkedUpload).where(ChunkedUpload.id==uid)).rowcount>0
+def _chunked_save_part(uid,number,etag,digest):
+    with SessionLocal() as db:
+        for _ in range(2):  # a retried part can arrive twice at once: the second look finds the first one's row
+            if not db.get(ChunkedUpload,uid):break
+            p=db.get(ChunkedPart,(uid,number)) or ChunkedPart(upload_id=uid,number=number)
+            p.etag,p.digest=etag,digest;db.add(p)
+            try:db.commit();return
+            except IntegrityError:db.rollback()
+    raise HTTPException(404,'Upload session not found; start the upload again')
 class ChunkedStartIn(BaseModel):
     kind:str=Field(pattern='^(media|pointcloud)$');filename:str=Field(min_length=1,max_length=255);size:int=Field(gt=0);content_type:str=''
 @app.post('/api/v1/inspections/{inspection_id}/chunked-uploads',status_code=201)
@@ -568,62 +597,82 @@ def start_chunked(inspection_id:int,body:ChunkedStartIn,db:Session=Depends(get_d
         if body.content_type not in ALLOWED:raise HTTPException(415,'Unsupported image/video type')
         if body.size>MAX_SIZE:raise HTTPException(413,'File too large')
         key=media_paths.upload_key(code,inspection.id,name,body.content_type,ALLOWED[body.content_type])
-    for uid,s in list(_chunked.items()):  # forget sessions abandoned for a day
-        if time.time()-s['started']>86400:_abort_chunked(_chunked.pop(uid))
+    for s in db.scalars(select(ChunkedUpload).where(ChunkedUpload.started_at<now()-dt.timedelta(days=1))).all():  # abandoned for a day
+        db.expunge(s);claimed=_chunked_claim(db,s.id);db.commit()
+        if claimed:_abort_chunked(s)
     target=ROOT/key;target.parent.mkdir(parents=True,exist_ok=True)
     s3=storage.multipart_start(target) if storage.enabled() else (None,None)
     if not s3[0]:target.write_bytes(b'')
     uid=uuid.uuid4().hex;parts=math.ceil(body.size/UPLOAD_PART)
-    _chunked[uid]=dict(inspection_id=inspection_id,kind=body.kind,name=name,ext=ext,key=key,size=body.size,content_type=body.content_type,
-                       s3_key=s3[0],s3_id=s3[1],parts=parts,etags={},digests={},started=time.time())
+    db.add(ChunkedUpload(id=uid,inspection_id=inspection_id,kind=body.kind,name=name,ext=ext,key=key,size=body.size,content_type=body.content_type,
+                         s3_key=s3[0],s3_id=s3[1],parts=parts,part_size=UPLOAD_PART));db.commit()
     return {'upload_id':uid,'part_size':UPLOAD_PART,'parts':parts}
 def _abort_chunked(s):
-    if s['s3_id']:storage.multipart_abort(s['s3_key'],s['s3_id'])
-    if s.get('completed'):storage.delete(ROOT/s['key'])  # already assembled in the bucket: never leave an unlisted object behind
-    (ROOT/s['key']).unlink(missing_ok=True)
+    if s.s3_id:storage.multipart_abort(s.s3_key,s.s3_id)
+    if s.completed:storage.delete(ROOT/s.key)  # already assembled in the bucket: never leave an unlisted object behind
+    (ROOT/s.key).unlink(missing_ok=True)
 @app.put('/api/v1/chunked-uploads/{upload_id}/parts/{number}')
 async def chunked_part(upload_id:str,number:int,request:Request):
-    s=_chunked.get(upload_id)
-    if not s:raise HTTPException(404,'Upload session not found (the server may have restarted); start the upload again')
-    if not 1<=number<=s['parts']:raise HTTPException(400,'Bad part number')
-    data=await request.body();expect=min(UPLOAD_PART,s['size']-(number-1)*UPLOAD_PART)
+    s=await run_in_threadpool(_chunked_get,upload_id)
+    if not 1<=number<=s.parts:raise HTTPException(400,'Bad part number')
+    data=await request.body();expect=min(s.part_size,s.size-(number-1)*s.part_size)
     if len(data)!=expect:raise HTTPException(400,f'Part {number} should be {expect} bytes, got {len(data)}')
-    if s['s3_id']:s['etags'][number]=await run_in_threadpool(storage.multipart_part,s['s3_key'],s['s3_id'],number,data)
-    else:
-        def write():
-            with (ROOT/s['key']).open('r+b') as out:out.seek((number-1)*UPLOAD_PART);out.write(data)
-        await run_in_threadpool(write)
-    s['digests'][number]=hashlib.sha256(data).digest();return {'part':number,'bytes':len(data)}
+    def store():
+        etag=None
+        try:
+            if s.s3_id:etag=storage.multipart_part(s.s3_key,s.s3_id,number,data)
+            else:
+                with (ROOT/s.key).open('r+b') as out:out.seek((number-1)*s.part_size);out.write(data)
+        except Exception:_chunked_get(upload_id);raise  # cancelled while this part was arriving: 404, not a server error
+        _chunked_save_part(upload_id,number,etag,hashlib.sha256(data).hexdigest())
+    await run_in_threadpool(store);return {'part':number,'bytes':len(data)}
 @app.post('/api/v1/chunked-uploads/{upload_id}/complete',status_code=201)
-async def chunked_complete(upload_id:str,background:BackgroundTasks,db:Session=Depends(get_db)):
-    s=_chunked.get(upload_id)
-    if not s:raise HTTPException(404,'Upload session not found (the server may have restarted); start the upload again')
-    missing=[n for n in range(1,s['parts']+1) if n not in s['digests']]
-    if missing:raise HTTPException(409,f'{len(missing)} part(s) missing, first {missing[0]}')
-    if s['s3_id'] and not s.get('completed'):await run_in_threadpool(storage.multipart_complete,s['s3_key'],s['s3_id'],s['etags'])
-    s['completed']=True  # a failed database write can be retried; cancelling now deletes the assembled file
-    sha=hashlib.sha256(b''.join(s['digests'][n] for n in range(1,s['parts']+1))).hexdigest()  # digest of the 32 MB part digests
-    if s['kind']=='pointcloud':
-        x=PointCloudFile(inspection_id=s['inspection_id'],filename=s['name'],storage_key=s['key'],file_format=s['ext'][1:],size_bytes=s['size'],sha256=sha)
-    else:x=Media(inspection_id=s['inspection_id'],filename=s['name'],storage_key=s['key'],content_type=s['content_type'],sha256=sha,size_bytes=s['size'])
-    def save():
-        db.add(x);db.commit();db.refresh(x);_chunked.pop(upload_id,None)
-        if s['kind']=='pointcloud':queue_copc(background,db,x)  # the browser copy (COPC) is built on the GPU worker
-        else:queue_thumbs(x.id,x.storage_key,x.content_type)  # previews ready before anyone opens the photo
-        return _pc_dict(x) if s['kind']=='pointcloud' else to_dict(x)
-    return await run_in_threadpool(save)
+def chunked_complete(upload_id:str,background:BackgroundTasks,db:Session=Depends(get_db)):
+    s=_chunked_get(upload_id);got={p.number:p for p in db.scalars(select(ChunkedPart).where(ChunkedPart.upload_id==upload_id)).all()};db.close()
+    missing=[n for n in range(1,s.parts+1) if n not in got]
+    if missing:
+        _chunked_get(upload_id)  # finished by another request just now: 404
+        raise HTTPException(409,f'{len(missing)} part(s) missing, first {missing[0]}')
+    if s.s3_id and not s.completed:
+        storage.multipart_complete(s.s3_key,s.s3_id,{n:p.etag for n,p in got.items()})
+        db.execute(update(ChunkedUpload).where(ChunkedUpload.id==upload_id).values(completed=True));db.commit()  # a failed database write can be retried; cancelling now deletes the assembled file
+    sha=hashlib.sha256(b''.join(bytes.fromhex(got[n].digest) for n in range(1,s.parts+1))).hexdigest()  # digest of the 32 MB part digests
+    if s.kind=='pointcloud':
+        x=PointCloudFile(inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,file_format=s.ext[1:],size_bytes=s.size,sha256=sha)
+    else:x=Media(inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,content_type=s.content_type,sha256=sha,size_bytes=s.size)
+    if not _chunked_claim(db,upload_id):db.rollback();raise HTTPException(404,'Upload session not found; it was already completed or cancelled')
+    db.add(x);db.commit();db.refresh(x)  # one transaction: the session goes exactly when the file appears
+    if s.kind=='pointcloud':queue_copc(background,db,x)  # the browser copy (COPC) is built on the GPU worker
+    else:queue_thumbs(x.id,x.storage_key,x.content_type)  # previews ready before anyone opens the photo
+    return _pc_dict(x) if s.kind=='pointcloud' else to_dict(x)
 @app.delete('/api/v1/chunked-uploads/{upload_id}',status_code=204)
-def chunked_cancel(upload_id:str):
-    s=_chunked.pop(upload_id,None)
-    if s:_abort_chunked(s)
+def chunked_cancel(upload_id:str,db:Session=Depends(get_db)):
+    s=db.get(ChunkedUpload,upload_id)
+    if s:
+        db.expunge(s);claimed=_chunked_claim(db,upload_id);db.commit();db.close()
+        if claimed:_abort_chunked(s)
     return Response(status_code=204)
 # ---------- COPC for the browser (Potree streams every point by level of detail) ----------
 COPC_LINK_HOURS=12
-_SIGNING_KEY=(os.getenv('URL_SIGNING_KEY') or uuid.uuid4().hex+uuid.uuid4().hex).encode()  # links stop working after a restart without it; the viewer asks for fresh ones
+_signing_cache:bytes|None=None
+def _signing_key()->bytes:
+    """URL_SIGNING_KEY, or a random key kept in the database: a link signed by one server process must open on the others."""
+    global _signing_cache
+    if _signing_cache is None:
+        value=os.getenv('URL_SIGNING_KEY')
+        if not value:
+            with SessionLocal() as db:
+                if not db.get(ServerSetting,'url_signing_key'):
+                    db.add(ServerSetting(key='url_signing_key',value=uuid.uuid4().hex+uuid.uuid4().hex))
+                    try:db.commit()
+                    except IntegrityError:db.rollback()  # another process was first: use its key
+                value=db.get(ServerSetting,'url_signing_key').value
+        _signing_cache=value.encode()
+    return _signing_cache
 def _copc_key(x):
     p=PurePosixPath(x.storage_key);stem=p.name[:-len('.copc.laz')] if p.name.lower().endswith('.copc.laz') else p.stem
     return str(p.with_name(f'{stem}.copc.laz'))
-def _copc_sig(file_id,exp):return hmac.new(_SIGNING_KEY,f'copc:{file_id}:{exp}'.encode(),hashlib.sha256).hexdigest()[:32]
+def _copc_sig(file_id,exp):return hmac.new(_signing_key(),f'copc:{file_id}:{exp}'.encode(),hashlib.sha256).hexdigest()[:32]
 def copc_url(x):
     """A link Potree can fetch without the sign-in header (copc.js sends plain range requests): signed, valid for hours."""
     if x.copc_status!='ready' or not x.copc_key:return None
