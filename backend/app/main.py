@@ -100,6 +100,10 @@ app.add_middleware(CORSMiddleware,allow_origins=os.getenv('CORS_ORIGINS','http:/
 @app.middleware('http')
 async def no_sniff(request,call_next):
     r=await call_next(request);r.headers['X-Content-Type-Options']='nosniff';return r  # browsers must not reinterpret uploads as HTML
+def _signed_in_user(token):
+    with SessionLocal() as db:return auth.authenticate(db,token)
+# Database work in async functions always goes through run_in_threadpool: waiting for a pooled connection on the event
+# loop stops the requests that hold the connections from finishing, and the whole server hangs (40 users were enough).
 @app.middleware('http')
 async def authentication_gate(request,call_next):
     path=request.url.path
@@ -108,7 +112,7 @@ async def authentication_gate(request,call_next):
     data=path.startswith(('/api/v1/','/uploads/','/recon/','/vendor-refs/'))
     public=path in ('/health','/api/v1/auth/login','/api/v1/auth/config') or path.startswith(('/api/v1/worker/','/api/v1/copc/')) or not data  # copc: signed links
     if public or request.method=='OPTIONS' or os.getenv('AUTH_DISABLED','false').lower()=='true':return await call_next(request)
-    with SessionLocal() as db:user=auth.authenticate(db,auth.token_from(request))
+    user=await run_in_threadpool(_signed_in_user,auth.token_from(request))
     if not user:return JSONResponse({'detail':'Authentication required'},401,{'WWW-Authenticate':'Bearer'})
     required=auth.minimum_role(path,request.method)
     if auth.ROLE_LEVEL.get(user.role,-1)<auth.ROLE_LEVEL[required]:return JSONResponse({'detail':f'{required.title()} role required'},403)
@@ -139,6 +143,14 @@ app.mount('/vendor-refs',SyncedFiles(directory=vendor.VENDOR_REFERENCE_DIR),name
 
 def get_db():
     with SessionLocal() as db: yield db
+
+def _upload_place(db,inspection_id):
+    """(site code or None) for an upload. Gives the connection back: it must not be held while the file arrives."""
+    try:
+        inspection=db.get(Inspection,inspection_id)
+        if not inspection:raise HTTPException(404,'Inspection not found')
+        site=db.get(Site,inspection.site_id);return site.code if site else None
+    finally:db.close()
 
 def to_dict(x): return {c.name:getattr(x,c.name) for c in x.__table__.columns}
 SITE_STATUSES={'active','maintenance','decommissioned','archived'}
@@ -493,13 +505,11 @@ def create_inspection(data:InspectionIn,db:Session=Depends(get_db)):
     x=Inspection(**data.model_dump());db.add(x);db.commit();db.refresh(x);return to_dict(x)
 @app.post('/api/v1/inspections/{inspection_id}/media',status_code=201)
 async def upload(inspection_id:int, file:UploadFile=File(...),db:Session=Depends(get_db)):
-    inspection=db.get(Inspection,inspection_id)
-    if not inspection:raise HTTPException(404,'Inspection not found')
-    site=db.get(Site,inspection.site_id)
-    if not site:raise HTTPException(404,'Site not found')
+    code=await run_in_threadpool(_upload_place,db,inspection_id)
+    if not code:raise HTTPException(404,'Site not found')
     if file.content_type not in ALLOWED:raise HTTPException(415,'Unsupported image/video type')
     name=Path(file.filename or 'upload').name[:255]
-    key=media_paths.upload_key(site.code,inspection.id,name,file.content_type,ALLOWED[file.content_type])
+    key=media_paths.upload_key(code,inspection_id,name,file.content_type,ALLOWED[file.content_type])
     target=ROOT/key;target.parent.mkdir(parents=True,exist_ok=True);size=0;sha=hashlib.sha256()
     try:
         with target.open('wb') as out:
@@ -509,9 +519,11 @@ async def upload(inspection_id:int, file:UploadFile=File(...),db:Session=Depends
                 sha.update(chunk);out.write(chunk)
         await run_in_threadpool(storage.push,target)
         x=Media(inspection_id=inspection_id,filename=name,storage_key=key,content_type=file.content_type,sha256=sha.hexdigest(),size_bytes=size)
-        db.add(x);db.commit();db.refresh(x)
-        queue_thumbs(x.id,key,x.content_type,release=True)  # previews from the file still on disk, then (bucket mode) it goes
-        return to_dict(x)
+        def save():
+            db.add(x);db.commit();db.refresh(x)
+            queue_thumbs(x.id,key,x.content_type,release=True)  # previews from the file still on disk, then (bucket mode) it goes
+            return to_dict(x)
+        return await run_in_threadpool(save)
     except Exception:
         target.unlink(missing_ok=True)
         raise
@@ -521,11 +533,9 @@ def _pc_dict(x):return to_dict(x)|{'role':'sidecar' if '.'+x.file_format in poin
 @app.post('/api/v1/inspections/{inspection_id}/pointclouds',status_code=201)
 async def upload_pointcloud(inspection_id:int,background:BackgroundTasks,file:UploadFile=File(...),db:Session=Depends(get_db)):
     """A point cloud for this inspection (.las .laz .ply .xyz .pts .txt .csv) or its sidecar (.lax index, .prj coordinate system)."""
-    inspection=db.get(Inspection,inspection_id)
-    if not inspection:raise HTTPException(404,'Inspection not found')
-    site=db.get(Site,inspection.site_id);name=Path(file.filename or 'cloud').name[:255];ext=Path(name).suffix.lower()
+    code=await run_in_threadpool(_upload_place,db,inspection_id);name=Path(file.filename or 'cloud').name[:255];ext=Path(name).suffix.lower()
     if ext not in pointcloud_mod.CLOUD_EXT|pointcloud_mod.SIDECAR_EXT:raise HTTPException(415,'Point clouds: .las .laz .e57 .ply .xyz .pts .txt .csv (sidecars .lax .prj)')
-    key=(media_paths.inspection_root(site.code if site else 'SITE',inspection.id)/'pointclouds'/f'{uuid.uuid4().hex[:12]}_{media_paths._segment(Path(name).stem,"cloud",70)}{ext}').as_posix()
+    key=(media_paths.inspection_root(code or 'SITE',inspection_id)/'pointclouds'/f'{uuid.uuid4().hex[:12]}_{media_paths._segment(Path(name).stem,"cloud",70)}{ext}').as_posix()
     target=ROOT/key;target.parent.mkdir(parents=True,exist_ok=True);size=0;sha=hashlib.sha256()
     try:
         with target.open('wb') as out:
@@ -535,7 +545,9 @@ async def upload_pointcloud(inspection_id:int,background:BackgroundTasks,file:Up
                 sha.update(chunk);out.write(chunk)
         await run_in_threadpool(storage.push,target);await run_in_threadpool(storage.release,target)
         x=PointCloudFile(inspection_id=inspection_id,filename=name,storage_key=key,file_format=ext[1:],size_bytes=size,sha256=sha.hexdigest())
-        db.add(x);db.commit();db.refresh(x);queue_copc(background,db,x);return _pc_dict(x)
+        def save():
+            db.add(x);db.commit();db.refresh(x);queue_copc(background,db,x);return _pc_dict(x)
+        return await run_in_threadpool(save)
     except Exception:
         target.unlink(missing_ok=True);raise
 # ---------- chunked uploads: large files arrive in parts so every request stays far below the proxy's 300 s limit ----------
@@ -594,10 +606,12 @@ async def chunked_complete(upload_id:str,background:BackgroundTasks,db:Session=D
     if s['kind']=='pointcloud':
         x=PointCloudFile(inspection_id=s['inspection_id'],filename=s['name'],storage_key=s['key'],file_format=s['ext'][1:],size_bytes=s['size'],sha256=sha)
     else:x=Media(inspection_id=s['inspection_id'],filename=s['name'],storage_key=s['key'],content_type=s['content_type'],sha256=sha,size_bytes=s['size'])
-    db.add(x);db.commit();db.refresh(x);_chunked.pop(upload_id,None)
-    if s['kind']=='pointcloud':queue_copc(background,db,x)  # the browser copy (COPC) is built on the GPU worker
-    else:queue_thumbs(x.id,x.storage_key,x.content_type)  # previews ready before anyone opens the photo
-    return _pc_dict(x) if s['kind']=='pointcloud' else to_dict(x)
+    def save():
+        db.add(x);db.commit();db.refresh(x);_chunked.pop(upload_id,None)
+        if s['kind']=='pointcloud':queue_copc(background,db,x)  # the browser copy (COPC) is built on the GPU worker
+        else:queue_thumbs(x.id,x.storage_key,x.content_type)  # previews ready before anyone opens the photo
+        return _pc_dict(x) if s['kind']=='pointcloud' else to_dict(x)
+    return await run_in_threadpool(save)
 @app.delete('/api/v1/chunked-uploads/{upload_id}',status_code=204)
 def chunked_cancel(upload_id:str):
     s=_chunked.pop(upload_id,None)

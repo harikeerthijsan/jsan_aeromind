@@ -1132,6 +1132,38 @@ def test_cancel_upload_deletes_unprocessed_media_only():
                              x1=0, y1=0, x2=1, y2=1, image_width=2, image_height=2, model_name='t')); db.commit()
         r = client.delete(f"/api/v1/media/{done['id']}"); assert r.status_code == 409 and 'detections' in r.json()['detail']  # processed: kept
 
+def test_no_database_work_on_the_event_loop(monkeypatch):
+    """Waiting for a pooled connection on the event loop hangs the whole server once the pool is used up."""
+    import asyncio
+    from sqlalchemy import event
+    from app import auth
+    from app.database import SessionLocal, engine
+    from app.models import User
+    on_loop = []
+    def check(conn, cursor, statement, *a):
+        try: asyncio.get_running_loop()
+        except RuntimeError: return
+        on_loop.append(statement[:80])
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            if not db.query(User).filter_by(email='loop@test.local').first():
+                db.add(User(email='loop@test.local', name='Loop', role='admin', password_hash=auth.hash_password('loop-test-1'), active=True)); db.commit()
+        monkeypatch.setenv('AUTH_DISABLED', 'false')
+        event.listen(engine, 'before_cursor_execute', check)
+        try:
+            assert client.get('/api/v1/sites').status_code == 401
+            tok = client.post('/api/v1/auth/login', json={'email': 'loop@test.local', 'password': 'loop-test-1'}).json()['token']
+            client.headers['Authorization'] = f'Bearer {tok}'
+            ins = client.post('/api/v1/inspections', json={'site_id': 1, 'label': 'loop'}).json()['id']
+            assert client.post(f'/api/v1/inspections/{ins}/media', files={'file': ('a.jpg', b'\xff\xd8\xff\xd9', 'image/jpeg')}).status_code == 201
+            assert client.post('/api/v1/inspections/999999/media', files={'file': ('a.jpg', b'x', 'image/jpeg')}).status_code == 404
+            assert client.post(f'/api/v1/inspections/{ins}/pointclouds', files={'file': ('a.xyz', b'0 0 0\n', 'text/plain')}).status_code == 201
+            up = client.post(f'/api/v1/inspections/{ins}/chunked-uploads', json={'kind': 'media', 'filename': 'b.jpg', 'size': 4, 'content_type': 'image/jpeg'}).json()
+            assert client.put(f"/api/v1/chunked-uploads/{up['upload_id']}/parts/1", content=b'\xff\xd8\xff\xd9').status_code == 200
+            assert client.post(f"/api/v1/chunked-uploads/{up['upload_id']}/complete").status_code == 201
+        finally: event.remove(engine, 'before_cursor_execute', check)
+    assert not on_loop, on_loop
+
 def test_chunked_upload_local_and_bucket(monkeypatch):
     """Large files arrive in parts (each request far below the proxy's 300 s limit); parts may come in any order."""
     from app import main, storage
