@@ -1,6 +1,7 @@
 import {useMemo,useState} from 'react';
 import {AlertTriangle,CheckCircle2,ChevronDown,ChevronRight,Film,Image as ImageIcon,Search,Trash2} from 'lucide-react';
-import {Media,json,request} from './api';import {toast} from './toast';
+import {Media,json,request} from './api';import {onDateTime} from './People';
+import {toast} from './toast';
 
 /** The inspection's uploaded photos and videos, to delete files that were uploaded by mistake: from storage and the
  * database, together with their detections and reviews (that part needs the manager role; the server checks). */
@@ -41,7 +42,7 @@ export default function UploadedFiles({inspectionId,media,onChanged,disabled}:{i
    </div>
    <ul className="up-files-list">{shown.slice(0,SHOW).map(m=><li key={m.id} className={sel.has(m.id)?'on':''} onClick={()=>!disabled&&toggle(m.id)}>
     <input type="checkbox" checked={sel.has(m.id)} disabled={disabled} onChange={()=>toggle(m.id)} onClick={e=>e.stopPropagation()}/>
-    {m.content_type.startsWith('video/')?<Film size={14}/>:<ImageIcon size={14}/>}<span title={m.filename}>{m.filename}</span><small>{size(m.size_bytes)}</small>
+    {m.content_type.startsWith('video/')?<Film size={14}/>:<ImageIcon size={14}/>}<span title={`${m.filename}\nUploaded by ${m.uploaded_by||'Not recorded'}${m.uploaded_at?` · ${onDateTime(m.uploaded_at)}`:''}`}>{m.filename}</span><small>{m.uploaded_by?`${m.uploaded_by} · `:''}{size(m.size_bytes)}</small>
     {m.processed&&<em title="Has detections or reviews">processed</em>}</li>)}</ul>
    {shown.length>SHOW&&<small className="muted">Showing {SHOW} of {shown.length}: search to narrow the list. "Select all" includes every matching file.</small>}
    {msg&&<div className={'up-files-msg '+(msg.ok?'ok':'error')}>{msg.ok?<CheckCircle2 size={14}/>:<AlertTriangle size={14}/>}{msg.text}</div>}

@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from sqlalchemy import String, Integer, BigInteger, Float, DateTime, ForeignKey, Text, JSON, UniqueConstraint, Boolean
+from sqlalchemy import String, Integer, BigInteger, Float, DateTime, ForeignKey, Text, JSON, UniqueConstraint, Boolean, Index
 from sqlalchemy.orm import Mapped, mapped_column
 from .database import Base
 
@@ -47,6 +47,10 @@ class Inspection(Base):
     status: Mapped[str] = mapped_column(String(48), default='draft')
     tower_type: Mapped[str | None] = mapped_column(String(60), nullable=True)  # chosen at upload (lattice / monopole); None = the site's type
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    # who did it: the signed-in user's name at that moment and their id (names can change). None = before this was recorded
+    created_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    created_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inspected_by: Mapped[str | None] = mapped_column(String(160), nullable=True)  # typed in: the pilot / field inspector, who may have no account
 class Media(Base):
     __tablename__ = 'media'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -60,6 +64,9 @@ class Media(Base):
     parent_media_id: Mapped[int | None] = mapped_column(ForeignKey('media.id'), nullable=True, index=True)
     frame_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     frame_time: Mapped[float | None] = mapped_column(Float, nullable=True)  # seconds into the video
+    uploaded_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    uploaded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 class Asset(Base):
     __tablename__ = 'assets'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -82,6 +89,9 @@ class Defect(Base):
     review_status: Mapped[str] = mapped_column(String(32), default='pending')
     notes: Mapped[str] = mapped_column(Text, default='')
     evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    reviewed_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 class Job(Base):
     __tablename__ = 'jobs'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -126,6 +136,20 @@ class ImageReview(Base):
     box_count: Mapped[int] = mapped_column(Integer, default=0)
     notes: Mapped[str] = mapped_column(Text, default='')
     reviewed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    reviewed_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+class ReviewEvent(Base):
+    # Every human decision, only ever added to: approving again must not hide who approved first.
+    __tablename__ = 'review_events'
+    __table_args__ = (Index('ix_review_events_target', 'kind', 'target_id'),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # photo (target = media) | defect | box3d | inspection
+    target_id: Mapped[int] = mapped_column(Integer)
+    action: Mapped[str] = mapped_column(String(32))  # approved | rejected | needs_evidence | moved | inspected_by ...
+    detail: Mapped[str] = mapped_column(Text, default='')
+    user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    user_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 class Annotation(Base):
     # Human-approved box. Raw model detections stay untouched in `detections` for model evaluation.
     __tablename__ = 'annotations'
@@ -196,6 +220,9 @@ class RegistrationCandidate(Base):
     box_method: Mapped[str | None] = mapped_column(String(16), nullable=True)  # dense (fitted to dense points) | estimate (photo-based)
     box_points: Mapped[int | None] = mapped_column(Integer, nullable=True)  # dense points the box was fitted to
     fit_iou: Mapped[float | None] = mapped_column(Float, nullable=True)  # median agreement between projected 3D box and source 2D boxes
+    reviewed_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    reviewed_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 class WorkerTask(Base):
     # Work for the GPU worker when the server has no GPU (GPU_WORKER=remote, e.g. on Railway): detection runs,
@@ -233,6 +260,8 @@ class PointCloudFile(Base):
     size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
     sha256: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    uploaded_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    uploaded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # COPC copy for the browser (every point, streamed level of detail by Potree): converted with Untwine on the GPU worker
     copc_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
     copc_status: Mapped[str | None] = mapped_column(String(20), nullable=True)  # queued / converting / ready / failed

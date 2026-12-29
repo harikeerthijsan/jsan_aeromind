@@ -12,11 +12,11 @@ from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
-from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, now
+from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, ReviewEvent, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, now
 from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training, procs
 from . import classes as fixed_classes  # the fixed class list (class ids)
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
@@ -164,6 +164,14 @@ def _upload_place(db,inspection_id):
 def fast_json(x):
     """The JSON FastAPI would send, for large answers: its converter visits every value in Python and took most of the time."""
     return Response(json.dumps(x,default=jsonable_encoder,ensure_ascii=False,allow_nan=False,separators=(',',':')),media_type='application/json')
+def who(request):
+    """(user id, name) of the signed-in person; (None, None) when sign-in is switched off."""
+    u=getattr(request.state,'auth_user',None);return (u.id,u.name) if u else (None,None)
+def log_event(db,request,kind,target_id,action,detail=''):
+    uid,name=who(request);db.add(ReviewEvent(kind=kind,target_id=target_id,action=action,detail=detail,user_id=uid,user_name=name))
+def sign_review(db,request,kind,row,action,detail=''):
+    """Record who decided on a defect or 3D box: the latest on the row, every decision in the history."""
+    row.reviewed_by_id,row.reviewed_by=who(request);row.reviewed_at=now();log_event(db,request,kind,row.id,action,detail)
 def to_dict(x): return {c.name:getattr(x,c.name) for c in x.__table__.columns}
 SITE_STATUSES={'active','maintenance','decommissioned','archived'}
 class SiteIn(BaseModel):
@@ -192,6 +200,9 @@ class SiteUpdate(BaseModel):
 class InspectionIn(BaseModel):
     site_id:int
     label:str=Field(min_length=2,max_length=200)
+    inspected_by:str|None=Field(None,max_length=160)
+class InspectionUpdate(BaseModel):
+    inspected_by:str|None=Field(max_length=160)
 class DefectDecision(BaseModel):
     status:str
     notes:str=''
@@ -498,12 +509,12 @@ def overview(days:int=Query(90,ge=7,le=366),db:Session=Depends(get_db)):
 def site_inspections_summary(site_id:int,db:Session=Depends(get_db)):
     """The tower's inspections, newest first, each with its files, QC progress, detection runs and 3D models."""
     if not db.get(Site,site_id):raise HTTPException(404,'Site not found')
-    out=[]
-    for x in db.scalars(select(Inspection).where(Inspection.site_id==site_id).order_by(Inspection.created_at.desc(),Inspection.id.desc())).all():
+    out=[];rows=db.scalars(select(Inspection).where(Inspection.site_id==site_id).order_by(Inspection.created_at.desc(),Inspection.id.desc())).all()
+    for x,base in zip(rows,inspection_dicts(db,rows)):
         cnt=lambda q:db.scalar(q) or 0
         m=select(func.count()).select_from(Media).where(Media.inspection_id==x.id)
         latest_job=db.scalar(select(Job).where(Job.inspection_id==x.id).order_by(Job.id.desc()))
-        out.append(to_dict(x)|{'photos':cnt(m.where(Media.parent_media_id.is_(None),Media.content_type.like('image/%'))),
+        out.append(base|{'photos':cnt(m.where(Media.parent_media_id.is_(None),Media.content_type.like('image/%'))),
             'videos':cnt(m.where(Media.parent_media_id.is_(None),Media.content_type.like('video/%'))),
             'images':cnt(m.where(Media.content_type.like('image/%'))),
             'approved_images':cnt(select(func.count()).select_from(ImageReview).where(ImageReview.inspection_id==x.id,ImageReview.status=='approved')),
@@ -517,17 +528,49 @@ def site_detail(site_id:int,db:Session=Depends(get_db)):
     x=db.get(Site,site_id)
     if not x:raise HTTPException(404,'Site not found')
     return to_dict(x)
+def inspection_dicts(db,rows):
+    """Inspections with who uploaded their files and where their QC stands; the same few queries for one or all of them."""
+    ids=[x.id for x in rows];image=Media.content_type.like('image/%');Frame=aliased(Media)
+    if not ids:return []
+    images=dict(db.execute(select(Media.inspection_id,func.count()).where(Media.inspection_id.in_(ids),image).group_by(Media.inspection_id)).all())
+    # a video without frames has nothing to approve yet, so its inspection is not finished
+    waiting=dict(db.execute(select(Media.inspection_id,func.count()).where(Media.inspection_id.in_(ids),Media.content_type.like('video/%'),Media.parent_media_id.is_(None),
+                            ~select(Frame.id).where(Frame.parent_media_id==Media.id).exists()).group_by(Media.inspection_id)).all())
+    qc={};uploads={}
+    for i,name,n,at in db.execute(select(ImageReview.inspection_id,ImageReview.reviewed_by,func.count(),func.max(ImageReview.reviewed_at)).join(Media,Media.id==ImageReview.media_id)
+            .where(ImageReview.inspection_id.in_(ids),ImageReview.status=='approved',ImageReview.frame_index==0,image).group_by(ImageReview.inspection_id,ImageReview.reviewed_by)):
+        qc.setdefault(i,[]).append({'name':name,'images':n,'last_at':at})
+    for model,top in ((Media,Media.parent_media_id.is_(None)),(PointCloudFile,True)):
+        for i,name,n in db.execute(select(model.inspection_id,model.uploaded_by,func.count()).where(model.inspection_id.in_(ids),top).group_by(model.inspection_id,model.uploaded_by)):
+            u=uploads.setdefault(i,{});u[name]=u.get(name,0)+n
+    out=[]
+    for x in rows:
+        by=sorted(qc.get(x.id,[]),key=lambda r:-r['images']);total=images.get(x.id,0);approved=sum(r['images'] for r in by);left=waiting.get(x.id,0)
+        out.append(to_dict(x)|{'uploads':[{'name':k,'files':n} for k,n in sorted(uploads.get(x.id,{}).items(),key=lambda kv:-kv[1])],
+            'qc':{'status':'not_started' if not approved else 'done' if approved>=total and not left else 'in_progress','approved':approved,'images':total,'videos_waiting':left,
+                  'reviewers':by,'last_at':max((r['last_at'] for r in by),default=None)}})
+    return out
 @app.get('/api/v1/inspections')
 def inspections(site_id:int|None=None,db:Session=Depends(get_db)):
     q=select(Inspection)
     if site_id:q=q.where(Inspection.site_id==site_id)
-    return [to_dict(x) for x in db.scalars(q.order_by(Inspection.id.desc())).all()]
+    return inspection_dicts(db,db.scalars(q.order_by(Inspection.id.desc())).all())
 @app.post('/api/v1/inspections',status_code=201)
-def create_inspection(data:InspectionIn,db:Session=Depends(get_db)):
+def create_inspection(data:InspectionIn,request:Request,db:Session=Depends(get_db)):
     if not db.get(Site,data.site_id):raise HTTPException(404,'Site not found')
-    x=Inspection(**data.model_dump());db.add(x);db.commit();db.refresh(x);return to_dict(x)
+    uid,name=who(request)
+    x=Inspection(site_id=data.site_id,label=data.label,inspected_by=(data.inspected_by or '').strip() or None,created_by_id=uid,created_by=name)
+    db.add(x);db.commit();db.refresh(x);return inspection_dicts(db,[x])[0]
+@app.patch('/api/v1/inspections/{inspection_id}')
+def update_inspection(inspection_id:int,data:InspectionUpdate,request:Request,db:Session=Depends(get_db)):
+    """Who inspected the tower on site (typed in, so older inspections can be completed too)."""
+    x=db.get(Inspection,inspection_id)
+    if not x:raise HTTPException(404,'Inspection not found')
+    new=(data.inspected_by or '').strip() or None
+    if new!=x.inspected_by:log_event(db,request,'inspection',x.id,'inspected_by',f'{x.inspected_by or "not recorded"} -> {new or "not recorded"}');x.inspected_by=new
+    db.commit();db.refresh(x);return inspection_dicts(db,[x])[0]
 @app.post('/api/v1/inspections/{inspection_id}/media',status_code=201)
-async def upload(inspection_id:int, file:UploadFile=File(...),db:Session=Depends(get_db)):
+async def upload(inspection_id:int,request:Request,file:UploadFile=File(...),db:Session=Depends(get_db)):
     code=await run_in_threadpool(_upload_place,db,inspection_id)
     if not code:raise HTTPException(404,'Site not found')
     if file.content_type not in ALLOWED:raise HTTPException(415,'Unsupported image/video type')
@@ -541,7 +584,7 @@ async def upload(inspection_id:int, file:UploadFile=File(...),db:Session=Depends
                 if size>MAX_SIZE:raise HTTPException(413,'File too large')
                 sha.update(chunk);out.write(chunk)
         await run_in_threadpool(storage.push,target)
-        x=Media(inspection_id=inspection_id,filename=name,storage_key=key,content_type=file.content_type,sha256=sha.hexdigest(),size_bytes=size)
+        uid,by=who(request);x=Media(inspection_id=inspection_id,filename=name,storage_key=key,content_type=file.content_type,sha256=sha.hexdigest(),size_bytes=size,uploaded_by_id=uid,uploaded_by=by,uploaded_at=now())
         def save():
             db.add(x);db.commit();db.refresh(x)
             queue_thumbs(x.id,key,x.content_type,release=True)  # previews from the file still on disk, then (bucket mode) it goes
@@ -554,7 +597,7 @@ async def upload(inspection_id:int, file:UploadFile=File(...),db:Session=Depends
 POINTCLOUD_MAX=int(os.getenv('POINTCLOUD_MAX_BYTES',str(10*1024**3)))
 def _pc_dict(x):return to_dict(x)|{'role':'sidecar' if '.'+x.file_format in pointcloud_mod.SIDECAR_EXT else 'cloud','copc_url':copc_url(x)}
 @app.post('/api/v1/inspections/{inspection_id}/pointclouds',status_code=201)
-async def upload_pointcloud(inspection_id:int,background:BackgroundTasks,file:UploadFile=File(...),db:Session=Depends(get_db)):
+async def upload_pointcloud(inspection_id:int,request:Request,background:BackgroundTasks,file:UploadFile=File(...),db:Session=Depends(get_db)):
     """A point cloud for this inspection (.las .laz .ply .xyz .pts .txt .csv) or its sidecar (.lax index, .prj coordinate system)."""
     code=await run_in_threadpool(_upload_place,db,inspection_id);name=Path(file.filename or 'cloud').name[:255];ext=Path(name).suffix.lower()
     if ext not in pointcloud_mod.CLOUD_EXT|pointcloud_mod.SIDECAR_EXT:raise HTTPException(415,'Point clouds: .las .laz .e57 .ply .xyz .pts .txt .csv (sidecars .lax .prj)')
@@ -567,7 +610,7 @@ async def upload_pointcloud(inspection_id:int,background:BackgroundTasks,file:Up
                 if size>POINTCLOUD_MAX:raise HTTPException(413,f'Point cloud larger than {POINTCLOUD_MAX//1024**3} GB')
                 sha.update(chunk);out.write(chunk)
         await run_in_threadpool(storage.push,target);await run_in_threadpool(storage.release,target)
-        x=PointCloudFile(inspection_id=inspection_id,filename=name,storage_key=key,file_format=ext[1:],size_bytes=size,sha256=sha.hexdigest())
+        uid,by=who(request);x=PointCloudFile(inspection_id=inspection_id,filename=name,storage_key=key,file_format=ext[1:],size_bytes=size,sha256=sha.hexdigest(),uploaded_by_id=uid,uploaded_by=by)
         def save():
             db.add(x);db.commit();db.refresh(x);queue_copc(background,db,x);return _pc_dict(x)
         return await run_in_threadpool(save)
@@ -639,7 +682,7 @@ async def chunked_part(upload_id:str,number:int,request:Request):
         _chunked_save_part(upload_id,number,etag,hashlib.sha256(data).hexdigest())
     await run_in_threadpool(store);return {'part':number,'bytes':len(data)}
 @app.post('/api/v1/chunked-uploads/{upload_id}/complete',status_code=201)
-def chunked_complete(upload_id:str,background:BackgroundTasks,db:Session=Depends(get_db)):
+def chunked_complete(upload_id:str,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
     s=_chunked_get(upload_id);got={p.number:p for p in db.scalars(select(ChunkedPart).where(ChunkedPart.upload_id==upload_id)).all()};db.close()
     missing=[n for n in range(1,s.parts+1) if n not in got]
     if missing:
@@ -649,9 +692,10 @@ def chunked_complete(upload_id:str,background:BackgroundTasks,db:Session=Depends
         storage.multipart_complete(s.s3_key,s.s3_id,{n:p.etag for n,p in got.items()})
         db.execute(update(ChunkedUpload).where(ChunkedUpload.id==upload_id).values(completed=True));db.commit()  # a failed database write can be retried; cancelling now deletes the assembled file
     sha=hashlib.sha256(b''.join(bytes.fromhex(got[n].digest) for n in range(1,s.parts+1))).hexdigest()  # digest of the 32 MB part digests
+    uid,by=who(request)
     if s.kind=='pointcloud':
-        x=PointCloudFile(inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,file_format=s.ext[1:],size_bytes=s.size,sha256=sha)
-    else:x=Media(inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,content_type=s.content_type,sha256=sha,size_bytes=s.size)
+        x=PointCloudFile(uploaded_by_id=uid,uploaded_by=by,inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,file_format=s.ext[1:],size_bytes=s.size,sha256=sha)
+    else:x=Media(uploaded_by_id=uid,uploaded_by=by,uploaded_at=now(),inspection_id=s.inspection_id,filename=s.name,storage_key=s.key,content_type=s.content_type,sha256=sha,size_bytes=s.size)
     if not _chunked_claim(db,upload_id):db.rollback();raise HTTPException(404,'Upload session not found; it was already completed or cancelled')
     db.add(x);db.commit();db.refresh(x)  # one transaction: the session goes exactly when the file appears
     if s.kind=='pointcloud':queue_copc(background,db,x)  # the browser copy (COPC) is built on the GPU worker
@@ -810,6 +854,7 @@ def purge_media(db,items):
     det_ids=set(db.scalars(select(Detection.id).where(Detection.media_id.in_(ids))).all())
     for model,key in ((Detection,'detections'),(ImageReview,'reviews'),(Annotation,'approved_boxes')):
         removed[key]=db.execute(delete(model).where(model.media_id.in_(ids))).rowcount or 0
+    db.execute(delete(ReviewEvent).where(ReviewEvent.kind=='photo',ReviewEvent.target_id.in_(ids)))
     inspections={x.inspection_id for x in items}
     if det_ids:
         for c in db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.inspection_id.in_(inspections))).all():
@@ -981,7 +1026,8 @@ def reviews(inspection_id:int,db:Session=Depends(get_db)):
 def media_annotations(media_id:int,frame_index:int=0,db:Session=Depends(get_db)):
     if not db.get(Media,media_id):raise HTTPException(404,'Media not found')
     r=db.scalar(select(ImageReview).where(ImageReview.media_id==media_id,ImageReview.frame_index==frame_index))
-    return {'review':to_dict(r) if r else None,'annotations':[to_dict(a) for a in db.scalars(select(Annotation).where(Annotation.review_id==r.id).order_by(Annotation.id)).all()] if r else []}
+    return {'review':to_dict(r) if r else None,'annotations':[to_dict(a) for a in db.scalars(select(Annotation).where(Annotation.review_id==r.id).order_by(Annotation.id)).all()] if r else [],
+            'history':[to_dict(e) for e in db.scalars(select(ReviewEvent).where(ReviewEvent.kind=='photo',ReviewEvent.target_id==media_id).order_by(ReviewEvent.id.desc()).limit(50)).all()]}
 def vendor_fields(b,class_name):
     # manufacturer only applies to vendor classes; a box relabelled to e.g. bolts drops it
     m=(b.manufacturer or '').strip()
@@ -996,7 +1042,7 @@ def condition_fields(b):
     return {'condition_grade':b.condition_grade,'condition_score':b.condition_score,'condition_defects':defects,'condition_source':'ai' if ai else 'reviewer',
             'condition_confidence':b.condition_confidence if ai else None,'condition_verified':b.condition_verified if ai else None,'condition_summary':(b.condition_summary or '')[:600] or None}
 @app.put('/api/v1/media/{media_id}/annotations')
-def approve_annotations(media_id:int,data:ReviewIn,db:Session=Depends(get_db)):
+def approve_annotations(media_id:int,data:ReviewIn,request:Request,db:Session=Depends(get_db)):
     """Approve the reviewed box set for one image: replaces its annotations and marks the model detections accepted/corrected/rejected."""
     m=db.get(Media,media_id)
     if not m:raise HTTPException(404,'Media not found')
@@ -1009,6 +1055,9 @@ def approve_annotations(media_id:int,data:ReviewIn,db:Session=Depends(get_db)):
     W,H=data.image_width,data.image_height;names=class_catalog(db);new_classes=[]
     r=db.scalar(select(ImageReview).where(ImageReview.media_id==media_id,ImageReview.frame_index==data.frame_index))
     if not r:r=ImageReview(inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index);db.add(r)
+    elif not r.reviewed_by and not db.scalar(select(ReviewEvent.id).where(ReviewEvent.kind=='photo',ReviewEvent.target_id==media_id).limit(1)):
+        db.add(ReviewEvent(kind='photo',target_id=media_id,action='approved',detail=f'{r.box_count} boxes',at=r.reviewed_at));db.flush()  # approved before names were recorded
+    r.reviewed_by_id,r.reviewed_by=who(request);log_event(db,request,'photo',media_id,'approved',f'{len(data.boxes)} boxes')
     r.status='approved';r.workflow=data.workflow;r.job_id=data.job_id;r.box_count=len(data.boxes);r.notes=data.notes;r.reviewed_at=now();db.flush()
     db.execute(delete(Annotation).where(Annotation.review_id==r.id))
     for b in data.boxes:
@@ -1136,9 +1185,9 @@ def rust_percent(ds):return max([d.get('extent_percent') or 0 for d in ds if d.g
 def annotations_csv(inspection_id:int,db:Session=Depends(get_db)):
     """Approved annotations of an inspection, one row per box, including manufacturer tags."""
     output=io.StringIO();w=csv.writer(output)
-    w.writerow(['image','media_id','class','x1','y1','x2','y2','box_source','model_confidence','manufacturer','product_model','vendor_source','vendor_confidence','vendor_basis','vendor_evidence','condition_grade','health_score','rust_percent','defects','condition_source','condition_verified','condition_summary','reviewed_at','workflow'])
+    w.writerow(['image','media_id','class','x1','y1','x2','y2','box_source','model_confidence','manufacturer','product_model','vendor_source','vendor_confidence','vendor_basis','vendor_evidence','condition_grade','health_score','rust_percent','defects','condition_source','condition_verified','condition_summary','reviewed_at','workflow','reviewed_by'])
     for a,m,r in db.execute(select(Annotation,Media,ImageReview).join(Media,Media.id==Annotation.media_id).join(ImageReview,ImageReview.id==Annotation.review_id).where(Annotation.inspection_id==inspection_id).order_by(Media.id,Annotation.id)):
-        w.writerow([m.filename,m.id,a.class_name,round(a.x1,1),round(a.y1,1),round(a.x2,1),round(a.y2,1),a.source,a.confidence,a.manufacturer,a.product_model,a.vendor_source,a.vendor_confidence,a.vendor_basis,a.vendor_evidence,a.condition_grade,a.condition_score,rust_percent(a.condition_defects),defects_text(a.condition_defects),a.condition_source,a.condition_verified,a.condition_summary,r.reviewed_at.isoformat(),r.workflow])
+        w.writerow([m.filename,m.id,a.class_name,round(a.x1,1),round(a.y1,1),round(a.x2,1),round(a.y2,1),a.source,a.confidence,a.manufacturer,a.product_model,a.vendor_source,a.vendor_confidence,a.vendor_basis,a.vendor_evidence,a.condition_grade,a.condition_score,rust_percent(a.condition_defects),defects_text(a.condition_defects),a.condition_source,a.condition_verified,a.condition_summary,r.reviewed_at.isoformat(),r.workflow,r.reviewed_by or ''])
     return StreamingResponse(iter([output.getvalue()]),media_type='text/csv',headers={'Content-Disposition':f'attachment; filename="INS-{inspection_id:04d}_annotations.csv"'})
 @app.get('/api/v1/sites/{site_id}/inventory')
 def site_inventory(site_id:int,inspection_id:int|None=None,db:Session=Depends(get_db)):
@@ -1167,7 +1216,7 @@ def site_inventory(site_id:int,inspection_id:int|None=None,db:Session=Depends(ge
             if a['condition_verified']:verified[a['condition_verified']]+=1
         images.append({'media_id':m.id,'inspection_id':m.inspection_id,'filename':m.filename,'url':f'/uploads/{m.storage_key}','status':r.status if r else 'pending',
                        'video':names.get(m.parent_media_id),'frame_index':m.frame_index,'frame_time':m.frame_time,
-                       'reviewed_at':r.reviewed_at if r else None,'workflow':r.workflow if r else None,'notes':r.notes if r else '',
+                       'reviewed_at':r.reviewed_at if r else None,'reviewed_by':r.reviewed_by if r else None,'workflow':r.workflow if r else None,'notes':r.notes if r else '',
                        'image_width':its[0]['image_width'] if its else None,'image_height':its[0]['image_height'] if its else None,'items':its})
     issues=sum(grades[g] for g in ('Fair','Poor','Critical'))
     return fast_json({'site':to_dict(site),'inspections':[to_dict(i) for i in insp],'images':images,'summary':{
@@ -1277,29 +1326,30 @@ def reconcile_registrations(db,model,inspection,candidates):
     removed=0
     for row in mutable:
         if row.id not in used:
-            if row.status=='needs_review':db.delete(row);removed+=1
+            if row.status=='needs_review':db.execute(delete(ReviewEvent).where(ReviewEvent.kind=='box3d',ReviewEvent.target_id==row.id));db.delete(row);removed+=1
             else:preserved+=1  # keep an explicit needs-adjustment decision even if a rebuild cannot reproduce it
     return {'created':created,'updated':updated,'preserved':preserved,'removed':removed}
 @app.patch('/api/v1/registrations/{candidate_id}')
-def review_registration(candidate_id:int,data:RegistrationReviewIn,db:Session=Depends(get_db)):
+def review_registration(candidate_id:int,data:RegistrationReviewIn,request:Request,db:Session=Depends(get_db)):
     row=db.get(RegistrationCandidate,candidate_id)
     if not row:raise HTTPException(404,'3D registration candidate not found')
-    row.status=_registration_status(data.status);db.commit();db.refresh(row);return to_dict(row)
+    row.status=_registration_status(data.status);sign_review(db,request,'box3d',row,row.status);db.commit();db.refresh(row);return to_dict(row)
 @app.patch('/api/v1/registrations/{candidate_id}/geometry')
-def move_registration(candidate_id:int,data:RegistrationGeometryIn,db:Session=Depends(get_db)):
+def move_registration(candidate_id:int,data:RegistrationGeometryIn,request:Request,db:Session=Depends(get_db)):
     row=db.get(RegistrationCandidate,candidate_id)
     if not row:raise HTTPException(404,'3D registration candidate not found')
     if row.status!='needs_adjustment':raise HTTPException(409,'Mark the 3D box as needs adjustment before moving it')
     row.x,row.y,row.z=data.x,data.y,data.z
     if data.yaw is not None:row.yaw=(data.yaw+math.pi)%(2*math.pi)-math.pi
+    log_event(db,request,'box3d',row.id,'moved')
     db.commit();db.refresh(row);return to_dict(row)
 @app.post('/api/v1/models/{model_id}/registrations/review')
-def review_registrations(model_id:int,data:RegistrationBulkReviewIn,db:Session=Depends(get_db)):
+def review_registrations(model_id:int,data:RegistrationBulkReviewIn,request:Request,db:Session=Depends(get_db)):
     if not db.get(Model3D,model_id):raise HTTPException(404,'3D model not found')
     ids=set(data.candidate_ids);rows=list(db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==model_id,RegistrationCandidate.id.in_(ids))))
     if len(rows)!=len(ids):raise HTTPException(404,'One or more 3D registration candidates were not found in this model')
     status=_registration_status(data.status)
-    for row in rows:row.status=status
+    for row in rows:row.status=status;sign_review(db,request,'box3d',row,status)
     db.commit();all_rows=db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==model_id).order_by(RegistrationCandidate.class_name,RegistrationCandidate.id)).all()
     return {'model_id':model_id,'updated_count':len(rows),'status':status,'candidates':[to_dict(row) for row in all_rows]}
 # ---------- Photo 3D view: measure on the drone photos, the 3D model's point cloud behind every pixel ----------
@@ -1799,11 +1849,11 @@ def update_asset(asset_id:int,data:AssetUpdate,db:Session=Depends(get_db)):
 @app.get('/api/v1/defects')
 def defects(db:Session=Depends(get_db)):return [to_dict(x) for x in db.scalars(select(Defect).order_by(Defect.id)).all()]
 @app.post('/api/v1/defects/{defect_id}/review')
-def review(defect_id:int,data:DefectDecision,db:Session=Depends(get_db)):
+def review(defect_id:int,data:DefectDecision,request:Request,db:Session=Depends(get_db)):
     if data.status not in {'approved','rejected','needs_evidence'}:raise HTTPException(422,'Invalid review status')
     x=db.get(Defect,defect_id)
     if not x:raise HTTPException(404,'Defect not found')
-    x.review_status=data.status;x.notes=data.notes;db.commit();db.refresh(x);return to_dict(x)
+    x.review_status=data.status;x.notes=data.notes;sign_review(db,request,'defect',x,data.status,data.notes);db.commit();db.refresh(x);return to_dict(x)
 @app.get('/api/v1/exports/assets.csv')
 def assets_csv(db:Session=Depends(get_db)):
     output=io.StringIO();writer=csv.writer(output)

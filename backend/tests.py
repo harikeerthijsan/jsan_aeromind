@@ -136,7 +136,7 @@ def test_approve_image_annotations():
             job=Job(inspection_id=i['id'],kind='detection',status='completed',stage='detection');db.add(job);db.flush()
             dets=[Detection(job_id=job.id,inspection_id=i['id'],media_id=m['id'],class_id=k,class_name=n,confidence=.9,x1=10,y1=10,x2=50,y2=50,image_width=100,image_height=80,model_name='test') for k,n in [(0,'qc_antenna'),(1,'qc_rru'),(1,'qc_rru')]]
             db.add_all(dets);db.commit();keep,edit,drop,job_id=dets[0].id,dets[1].id,dets[2].id,job.id
-        assert client.get(f"/api/v1/media/{m['id']}/annotations").json()=={'review':None,'annotations':[]}
+        assert client.get(f"/api/v1/media/{m['id']}/annotations").json()=={'review':None,'annotations':[],'history':[]}
         boxes=[{'detection_id':keep,'class_name':'qc_antenna','x1':10,'y1':10,'x2':50,'y2':50},
                {'detection_id':edit,'class_name':'qc_antenna','x1':12,'y1':10,'x2':50,'y2':50},
                {'class_name':'qc_new_part','x1':95,'y1':70,'x2':60,'y2':200}]  # reversed + out of bounds: normalised and clamped
@@ -1211,6 +1211,51 @@ def test_workspace_is_the_six_lists_in_one_answer():
         site = next(s for s in o['sites'] if s['id'] == 2); media = client.get(f'/api/v1/inspections/{i}/media').json()
         assert site['last_inspection']['id'] == i and site['cover_media_id'] == next(m['id'] for m in media if m['filename'] == 'A.jpg')
         assert o['latest']['id'] == i and first < 40  # not one query per inspection
+
+def test_who_created_uploaded_and_approved(monkeypatch):
+    from app.database import SessionLocal
+    from app.models import Defect, ImageReview, Model3D, RegistrationCandidate, ReviewEvent
+    monkeypatch.setenv('AUTH_DISABLED', 'false')
+    with TestClient(app) as c:
+        def login(role):
+            token = c.post('/api/v1/auth/login', json={'email': f'{role}@aeromind.local', 'password': 'AeroMind@123'}).json()['token']; c.cookies.clear()
+            h = {'Authorization': 'Bearer ' + token}; return h, c.get('/api/v1/auth/me', headers=h).json()['name']
+        (boss, boss_name), (insp, insp_name) = login('admin'), login('inspector'); assert boss_name != insp_name
+        # a name sent by the browser is ignored: only the signed-in account counts
+        i = c.post('/api/v1/inspections', headers=boss, json={'site_id': 3, 'label': 'Named', 'inspected_by': '  Field Pilot ', 'created_by': 'Someone Else'}).json()
+        assert (i['created_by'], i['inspected_by'], i['qc']['status']) == (boss_name, 'Field Pilot', 'not_started')
+        ms = [c.post(f"/api/v1/inspections/{i['id']}/media", headers=insp, files={'file': (f'{n}.jpg', b'\xff\xd8\xff\xd9', 'image/jpeg')}).json() for n in 'ab']
+        assert ms[0]['uploaded_by'] == insp_name and ms[0]['uploaded_at']
+        body = {'workflow': 'manual_qc', 'image_width': 100, 'image_height': 100, 'boxes': []}
+        row = lambda: next(x for x in c.get('/api/v1/workspace', headers=boss).json()['inspections'] if x['id'] == i['id'])
+        approve = lambda m, who: c.put(f"/api/v1/media/{m['id']}/annotations", headers=who, json=body).json()
+        assert approve(ms[0], insp)['review']['reviewed_by'] == insp_name
+        assert row()['qc']['status'] == 'in_progress' and row()['uploads'] == [{'name': insp_name, 'files': 2}]
+        approve(ms[1], insp); assert row()['qc']['status'] == 'done' and row()['qc']['reviewers'][0]['images'] == 2
+        again = approve(ms[0], boss)  # the first approval stays in the history
+        assert again['review']['reviewed_by'] == boss_name and [e['user_name'] for e in again['history']] == [boss_name, insp_name]
+        assert {r['name'] for r in row()['qc']['reviewers']} == {boss_name, insp_name}
+        # an approval from before names were recorded shows up as unknown, not as the next person's
+        with SessionLocal() as db:
+            db.query(ReviewEvent).filter_by(kind='photo', target_id=ms[1]['id']).delete()
+            db.query(ImageReview).filter_by(media_id=ms[1]['id']).update({'reviewed_by': None, 'reviewed_by_id': None}); db.commit()
+        assert [e['user_name'] for e in approve(ms[1], boss)['history']] == [boss_name, None]
+        # an unprocessed video keeps QC open
+        c.post(f"/api/v1/inspections/{i['id']}/media", headers=insp, files={'file': ('v.mp4', b'\0' * 32, 'video/mp4')})
+        assert row()['qc']['status'] == 'in_progress' and row()['qc']['videos_waiting'] == 1
+        assert c.patch(f"/api/v1/inspections/{i['id']}", headers=insp, json={'inspected_by': 'New Pilot'}).json()['inspected_by'] == 'New Pilot'
+        assert c.patch(f"/api/v1/inspections/{i['id']}", headers=login('viewer')[0], json={'inspected_by': 'x'}).status_code == 403
+        with SessionLocal() as db:
+            d = db.query(Defect).first().id; m3 = Model3D(inspection_id=i['id'], status='completed'); db.add(m3); db.flush()
+            boxes = [RegistrationCandidate(model_id=m3.id, inspection_id=i['id'], site_id=3, class_name='rru', x=n, y=0, z=0, confidence=.5, evidence_count=1, media_count=1, point_count=1, spread=0) for n in range(2)]
+            db.add_all(boxes); db.commit(); mid, ids = m3.id, [b.id for b in boxes]
+        assert c.post(f'/api/v1/defects/{d}/review', headers=insp, json={'status': 'approved'}).json()['reviewed_by'] == insp_name
+        assert {b['reviewed_by'] for b in c.post(f'/api/v1/models/{mid}/registrations/review', headers=insp, json={'candidate_ids': ids, 'status': 'approved'}).json()['candidates']} == {insp_name}
+        assert c.patch(f'/api/v1/registrations/{ids[0]}', headers=boss, json={'status': 'rejected'}).json()['reviewed_by'] == boss_name
+        with SessionLocal() as db: assert [e.user_name for e in db.query(ReviewEvent).filter_by(kind='box3d', target_id=ids[0]).order_by(ReviewEvent.id)] == [insp_name, boss_name]
+        # deleting a photo takes its history along: its id can be used again
+        assert c.post(f"/api/v1/inspections/{i['id']}/media/delete", headers=boss, json={'media_ids': [ms[0]['id']]}).status_code == 200
+        with SessionLocal() as db: assert not db.query(ReviewEvent).filter_by(kind='photo', target_id=ms[0]['id']).count()
 
 def test_web_app_files_are_cached_by_name(tmp_path):
     """Hashed files are cached for good; the page itself never; a file of an earlier deployment is a 404, not index.html."""

@@ -1,12 +1,12 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,Archive,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
-import {Site,request,json} from './api';import {toast} from './toast';
+import {Inspection,Site,request,json} from './api';import {InspectionDialog,NOT_RECORDED,QcBadge,QcBy,names} from './People';import {toast} from './toast';
 import {LocationPicker,SitesMap} from './SiteMap';
 import './sites.css';
 
 type Stats={inspections:number;last_inspection_at:string|null;photos:number;videos:number;images:number;approved_images:number;items:number;items_with_defects:number;poor_or_critical:number;models:number;dense_models:number;boxes_3d:number;jobs_running:number};
 type SiteRow=Site&{stats:Stats};
-type InspectionRow={id:number;label:string;status:string;created_at:string;photos:number;videos:number;images:number;approved_images:number;detections:number;items_with_defects:number;models:{id:number;dense:boolean|null;status:string}[];latest_job:{id:number;kind:string;status:string;progress:number;detail:string}|null};
+type InspectionRow=Inspection&{photos:number;videos:number;images:number;approved_images:number;detections:number;items_with_defects:number;models:{id:number;dense:boolean|null;status:string}[];latest_job:{id:number;kind:string;status:string;progress:number;detail:string}|null};
 type Form={code:string;name:string;region:string;operator:string;tower_type:string;height_m:string;latitude:string;longitude:string;address:string;notes:string;status:string};
 
 const STRUCTURES=['Lattice','Monopole','Guyed mast','Rooftop','Camouflaged','Other'];
@@ -80,23 +80,22 @@ function Progress({done,total}:{done:number;total:number}){const pct=total?Math.
  return <div className="st-progress" title={`${done} of ${total} images approved in QC`}><div><i style={{width:pct+'%'}}/></div><small>{total?`${done}/${total}`:'—'}</small></div>}
 
 function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>void;canManage:boolean}){
- const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[label,setLabel]=useState(''),[adding,setAdding]=useState(false);
+ const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[adding,setAdding]=useState(false);
  const load=()=>request<InspectionRow[]>(`/api/v1/sites/${site.id}/inspections-summary`).then(setRows).catch(e=>setError(errText(e)));
  useEffect(()=>{setRows(null);setError('');setAdding(false);load()},[site.id]);
- useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose]);
+ useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!adding)onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose,adding]);
  const open=(page:string)=>{select(site.id);go(page)};
- async function addInspection(){if(label.trim().length<2)return;try{await request('/api/v1/inspections',json('POST',{site_id:site.id,label:label.trim()}));toast.success('Inspection created',label.trim());setAdding(false);setLabel('');await load();reload()}catch(e){setError(errText(e));toast.error('Could not create the inspection',e)}}
  const s=site.stats,archived=site.status==='archived';
  const maps=site.latitude!=null&&site.longitude!=null?`https://www.openstreetmap.org/?mlat=${site.latitude}&mlon=${site.longitude}#map=17/${site.latitude}/${site.longitude}`:null;
  return <div className="st-overlay st-drawer-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><aside className="st-drawer">
   <div className="st-drawer-head"><div className="st-modal-icon"><RadioTower size={18}/></div><div><h2>{site.code}</h2><small>{site.name}</small></div><span className={'st-status '+site.status}>{statusLabel(site.status)}</span><button className="st-icon-btn" onClick={onClose} aria-label="Close"><X size={18}/></button></div>
   <div className="st-drawer-actions">
-   {canManage&&<button className="btn primary" onClick={()=>{setAdding(true);setLabel('Drone survey '+new Date().toLocaleDateString())}} disabled={archived}><Plus size={14}/>New inspection</button>}
+   {canManage&&<button className="btn primary" onClick={()=>setAdding(true)} disabled={archived}><Plus size={14}/>New inspection</button>}
    {canManage&&<button className="btn outline" onClick={()=>open('upload')}><UploadCloud size={14}/>Upload media</button>}
    <button className="btn outline" onClick={()=>open('twin')}><Layers size={14}/>Digital twin</button>
    {canManage&&<button className="btn outline" onClick={onEdit}><Edit3 size={14}/>Edit</button>}
   </div>
-  {adding&&<form className="st-inline-form" onSubmit={e=>{e.preventDefault();addInspection()}}><input autoFocus value={label} onChange={e=>setLabel(e.target.value)} placeholder="Inspection label"/><button className="btn primary" disabled={label.trim().length<2}>Create</button><button type="button" className="btn outline" onClick={()=>setAdding(false)}>Cancel</button></form>}
+  {adding&&<InspectionDialog site={site} onClose={()=>setAdding(false)} onSaved={async()=>{await load();reload()}}/>}
   <div className="st-drawer-body">
    <div className="st-kpis"><div><strong>{s.inspections}</strong><small>Inspections</small></div><div><strong>{s.photos}</strong><small>Photos{s.videos?` · ${s.videos} video`:''}</small></div><div><strong>{s.models}</strong><small>3D models</small></div><div className={s.items_with_defects?'warn':''}><strong>{s.items_with_defects}</strong><small>With defects</small></div></div>
    <div className="st-details">
@@ -115,6 +114,8 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
       {r.models.filter(m=>m.status==='completed').length>0&&<span><Box size={12}/>{r.models.filter(m=>m.status==='completed').map(m=>m.dense?'dense':'sparse').join(' + ')} 3D</span>}
       {r.items_with_defects>0&&<span className="warn"><ShieldAlert size={12}/>{r.items_with_defects} defects</span>}</div>
      <Progress done={r.approved_images} total={r.images}/>
+     {r.qc&&<div><QcBadge qc={r.qc}/><QcBy qc={r.qc}/></div>}
+     <div className="st-ins-people"><span>Inspected by <b>{r.inspected_by||NOT_RECORDED}</b></span><span>Created by <b>{r.created_by||NOT_RECORDED}</b></span>{!!r.uploads?.length&&<span>Files uploaded by <b>{names(r.uploads)}</b></span>}</div>
      {r.latest_job&&['queued','running','failed'].includes(r.latest_job.status)&&<small className={'st-job '+r.latest_job.status}>{r.latest_job.kind==='reconstruction'?'3D build':'Detection'} {r.latest_job.status}{r.latest_job.status==='running'?` · ${r.latest_job.progress}%`:''}</small>}
      <div className="st-ins-links"><button className="text-btn" onClick={()=>open('detection')}>Detections</button><button className="text-btn" onClick={()=>open('review')}><ClipboardCheck size={12}/>QC review</button><button className="text-btn" onClick={()=>open('reconstruction')}><Box size={12}/>3D</button><button className="text-btn" onClick={()=>open('assets')}>Inventory <ArrowRight size={12}/></button></div>
     </div>)}</div>}

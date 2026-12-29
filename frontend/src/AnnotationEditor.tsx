@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {MousePointer2,Square,ZoomIn,ZoomOut,Maximize,Minimize,Undo2,Redo2,Trash2,Tag,ChevronLeft,ChevronRight,CheckCircle2,RotateCcw,ScanEye,Eraser,Plus,Download,Sparkles} from 'lucide-react';
-import {API,getAuthToken,request,json,Media,Detection,ClassInfo,Review,Annotation,MediaAnnotations,VendorInfo,VendorSuggestion,VendorRef,VendorCandidate,ConditionDefect,ConditionResult} from './api';import {toast} from './toast';
+import {API,getAuthToken,request,json,Media,Detection,ClassInfo,Review,Annotation,MediaAnnotations,VendorInfo,VendorSuggestion,VendorRef,VendorCandidate,ConditionDefect,ConditionResult} from './api';import {NOT_RECORDED,onDateTime} from './People';import {toast} from './toast';
 const palette=['#e6194b','#3cb44b','#ffe119','#4363d8','#f58231','#911eb4','#42d4f4','#f032e6','#bfef45','#fabed4','#469990','#dcbeff','#9a6324','#fffac8','#800000','#aaffc3'];
 export const colorOf=(id:number)=>palette[(id%palette.length+palette.length)%palette.length];export const isVideo=(m:Media)=>m.content_type.startsWith('video/');
 export type Workflow='ai_detection'|'manual_qc';
@@ -222,7 +222,8 @@ export default function AnnotationEditor({media,workflow,detections,jobId,classe
    </div></div>
   <div className="viewer-right ann-side"><div className="ann-scroll">
    <div className="panel-head"><h2>Annotations</h2><span className={'badge '+status[0]}>{status[1]}</span></div>
-   {review&&<p className="muted ann-meta"><CheckCircle2 size={13}/>Approved {new Date(review.reviewed_at).toLocaleString()} via {review.workflow==='manual_qc'?'manual QC':'AI detection'} · {review.box_count} boxes</p>}
+   {review&&<p className="muted ann-meta"><CheckCircle2 size={13}/>Approved by {review.reviewed_by||NOT_RECORDED} on {onDateTime(review.reviewed_at)} via {review.workflow==='manual_qc'?'manual QC':'AI detection'} · {review.box_count} boxes</p>}
+   {(loaded?.history?.length||0)>1&&<details className="ann-history"><summary>Approval history ({loaded!.history!.length})</summary><ul>{loaded!.history!.map(h=><li key={h.id}>{h.user_name||NOT_RECORDED} · {onDateTime(h.at)} · {h.detail}</li>)}</ul></details>}
    {boxes.some(b=>b.confidence!=null)&&<label className="det-conf"><span>Min confidence <b>{minConf.toFixed(2)}</b></span><input type="range" min={0} max={1} step={0.05} value={minConf} onChange={e=>onMinConf(+e.target.value)}/></label>}
    {[...counts].sort((a,b)=>b[1].n-a[1].n).map(([name,{id,n}])=><button key={name} title={hidden.has(name)?'Show class':'Hide class'} className={'det-class '+(hidden.has(name)?'off':'')} onClick={()=>onToggleClass(name)}><i style={{background:colorOf(id)}}/><span>{name}</span><b>{n}</b></button>)}
    {shown.length>0&&(()=>{const todo=[...shown].filter(b=>!b.condition_grade).sort((a,b)=>(b.x2-b.x1)*(b.y2-b.y1)-(a.x2-a.x1)*(a.y2-a.y1)),issues=shown.filter(b=>b.condition_grade&&ISSUE.has(b.condition_grade)),disputed=shown.filter(b=>b.condition_verified==='disputed');

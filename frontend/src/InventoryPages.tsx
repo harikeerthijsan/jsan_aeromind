@@ -3,7 +3,7 @@ import {Database,ShieldAlert,Image as ImageIcon,CheckCircle2,AlertTriangle,Downl
 import {API,request,Site,Inspection,Annotation} from './api';import {colorOf,fmtTime} from './AnnotationEditor';
 
 // Observed inventory and condition from QC-approved images (GET /api/v1/sites/{id}/inventory)
-type InvImage={video:string|null;frame_time:number|null;media_id:number;inspection_id:number;filename:string;url:string;status:string;reviewed_at:string|null;workflow:string|null;notes:string;image_width:number|null;image_height:number|null;items:Annotation[]};
+type InvImage={video:string|null;frame_time:number|null;media_id:number;inspection_id:number;filename:string;url:string;status:string;reviewed_at:string|null;reviewed_by?:string|null;workflow:string|null;notes:string;image_width:number|null;image_height:number|null;items:Annotation[]};
 type ClassRow={class_name:string;class_id:number;count:number;manufacturers:Record<string,number>;grades:Record<string,number>;defects:number};
 type Inventory={site:Site;inspections:Inspection[];images:InvImage[];summary:{images_total:number;images_approved:number;items:number;items_with_defects:number;grades:Record<string,number>;manufacturers:Record<string,number>;defect_types:Record<string,number>;verified:Record<string,number>;by_class:ClassRow[]}};
 const GRADES=['Critical','Poor','Fair','Good','Unknown','Not assessed'],ISSUES=['Critical','Poor','Fair'];
@@ -73,7 +73,7 @@ export function AssetInventory({site,legacy}:{site?:Site;legacy:React.ReactNode}
     const grades:Record<string,number>={};img.items.forEach(a=>{grades[gradeOf(a)]=(grades[gradeOf(a)]||0)+1});const issues=img.items.filter(a=>ISSUES.includes(gradeOf(a))).length,isOpen=open.has(img.media_id);
     return <article key={img.media_id} className="inv-card">
      <ImageOverlay img={img} hover={hover} onHover={setHover}/>
-     <div className="inv-card-body"><div className="inv-card-head"><div><b>{img.filename}</b><small>{img.video?`frame at ${fmtTime(img.frame_time||0)} of ${img.video} · `:''}{insCode(img.inspection_id)} · approved {fmtDate(img.reviewed_at)} · {img.workflow==='manual_qc'?'manual QC':'AI detection'}</small></div>{issues>0?<span className="badge poor">{issues} with defects</span>:<span className="badge good">Approved</span>}</div>
+     <div className="inv-card-body"><div className="inv-card-head"><div><b>{img.filename}</b><small>{img.video?`frame at ${fmtTime(img.frame_time||0)} of ${img.video} · `:''}{insCode(img.inspection_id)} · approved by {img.reviewed_by||'Not recorded'} on {fmtDate(img.reviewed_at)} · {img.workflow==='manual_qc'?'manual QC':'AI detection'}</small></div>{issues>0?<span className="badge poor">{issues} with defects</span>:<span className="badge good">Approved</span>}</div>
       <div className="inv-chips">{[...counts].sort((a,b)=>b[1].n-a[1].n).map(([n,{id,n:k}])=><span key={n} className="inv-chip"><i style={{background:colorOf(id)}}/>{pretty(n)} <small>{k}</small></span>)}</div>
       <GradeBar grades={grades} total={img.items.length}/>
       {img.notes&&<p className="muted inv-note">“{img.notes}”</p>}
@@ -113,7 +113,7 @@ export function ConditionFindings({site,legacy}:{site?:Site;legacy:React.ReactNo
      <ItemThumb img={img} item={item} size={92}/>
      <div className="inv-finding-main"><div className="inv-finding-head"><b>{pretty(item.class_name)}{item.manufacturer&&item.manufacturer!=='Unknown'?` · ${item.manufacturer}`:''}</b><GradeBadge grade={item.condition_grade} score={item.condition_score}/>
        {item.condition_source==='reviewer'?<span className="inv-src">set by reviewer</span>:item.condition_verified==='confirmed'?<span className="inv-src ok"><CheckCircle2 size={12}/>confirmed by 2nd model</span>:item.condition_verified==='disputed'?<span className="inv-src warn"><AlertTriangle size={12}/>disputed by 2nd model</span>:item.condition_source==='ai'?<span className="inv-src">AI</span>:null}</div>
-      <small className="muted">{img.video?`${img.video} @ ${fmtTime(img.frame_time||0)}`:img.filename} · {insCode(img.inspection_id)} · approved {fmtDate(img.reviewed_at)}</small>
+      <small className="muted">{img.video?`${img.video} @ ${fmtTime(img.frame_time||0)}`:img.filename} · {insCode(img.inspection_id)} · approved by {img.reviewed_by||'Not recorded'} on {fmtDate(img.reviewed_at)}</small>
       {(item.condition_defects||[]).length>0&&<div className="inv-chips">{item.condition_defects!.map((d,i)=><span key={i} className={'inv-chip sev-'+d.severity+(d.confirmed===false?' dim':'')} title={d.evidence}>{pretty(d.type)} · {d.severity} · ~{d.extent_percent}%{d.location?` · ${d.location}`:''}</span>)}</div>}
       {item.condition_summary&&<p>{item.condition_summary}</p>}</div>
      <button className="btn outline" onClick={()=>openInQC(nav,img,item)}><ExternalLink size={13}/>Open in QC</button></div>})}</div>}

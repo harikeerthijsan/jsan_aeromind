@@ -2,7 +2,7 @@ import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,ArrowRight,Box,CheckCircle2,Cpu,FileBox,Film,Image as ImageIcon,Plus,UploadCloud,X} from 'lucide-react';
 import {Inspection,Media,Site,json,request,uploadChunked,uploadFile} from './api';import {toast} from './toast';
 import PointCloudPanel,{PointCloudFile,buildFromPointCloud,mb} from './PointCloudPanel';
-import UploadedFiles from './UploadedFiles';
+import UploadedFiles from './UploadedFiles';import {InspectionDialog} from './People';
 import './upload.css';
 
 /** Media Upload: 1 photos & videos -> 2 point cloud (optional) -> 3 processing, for one chosen inspection.
@@ -18,7 +18,7 @@ function Step({n,title,hint,done,children}:{n:number;title:string;hint:string;do
 
 export default function UploadPage({site,inspections,go,onChanged}:{site?:Site;inspections:Inspection[];go:(page:string)=>void;onChanged:()=>unknown}){
  const mine=useMemo(()=>inspections.filter(i=>i.site_id===site?.id).sort((a,b)=>b.id-a.id),[inspections,site?.id]);
- const [inspectionId,setInspectionId]=useState<number|null>(null),[newLabel,setNewLabel]=useState<string|null>(null);
+ const [inspectionId,setInspectionId]=useState<number|null>(null),[creating,setCreating]=useState(false);
  const [media,setMedia]=useState<Media[]>([]),[clouds,setClouds]=useState<PointCloudFile[]>([]);
  const [batch,setBatch]=useState<Batch|null>(null),[msg,setMsg]=useState<Msg>(null),[busy,setBusy]=useState(''),[drag,setDrag]=useState(false);
  const [auto,setAuto]=useState(()=>{try{return localStorage.getItem('aeromind.upload.auto')!=='false'}catch{return true}});
@@ -37,9 +37,7 @@ export default function UploadPage({site,inspections,go,onChanged}:{site?:Site;i
  async function setTower(t:'lattice'|'monopole'){if(!inspection||t===towerType)return;setBusy('tower');
   try{await request(`/api/v1/inspections/${inspection.id}/tower-type`,json('PATCH',{tower_type:t}));setTypes(m=>({...m,[inspection.id]:t}));toast.success(`Tower type set to ${t}`,`Detection uses the ${t} model`);onChanged()}
   catch(e){setMsg({kind:'error',text:String((e as Error).message||e)});toast.error('Could not change the tower type',e)}finally{setBusy('')}}
- async function createInspection(){if(!site||!newLabel||newLabel.trim().length<2)return;setBusy('inspection');
-  try{const x=await request<Inspection>('/api/v1/inspections',json('POST',{site_id:site.id,label:newLabel.trim()}));setNewLabel(null);toast.success('Inspection created',x.label);await onChanged();setInspectionId(x.id)}
-  catch(e){setMsg({kind:'error',text:String((e as Error).message||e)});toast.error('Could not create the inspection',e)}finally{setBusy('')}}
+
 
  async function upload(list:FileList|File[]){
   if(!inspection){setMsg({kind:'warn',text:'Create an inspection for this tower first.'});return}
@@ -87,11 +85,10 @@ export default function UploadPage({site,inspections,go,onChanged}:{site?:Site;i
    <section className="panel up-target">
     <div><small>Tower</small><b>{site?`${site.code} · ${site.name}`:'Select a tower above'}</b></div>
     <div className="up-target-ins"><small>Inspection</small>
-     {newLabel===null?<div className="up-row"><select value={inspection?.id??''} onChange={e=>setInspectionId(+e.target.value)} disabled={uploading||!mine.length}>
+     <div className="up-row"><select value={inspection?.id??''} onChange={e=>setInspectionId(+e.target.value)} disabled={uploading||!mine.length}>
        {mine.length?mine.map(i=><option key={i.id} value={i.id}>INS-{String(i.id).padStart(4,'0')} · {i.label}</option>):<option value="">No inspections yet</option>}</select>
-      <button className="btn outline" disabled={uploading||!site} onClick={()=>setNewLabel('Drone survey '+new Date().toLocaleDateString())}><Plus size={14}/>New inspection</button></div>
-     :<form className="up-row" onSubmit={e=>{e.preventDefault();createInspection()}}><input autoFocus value={newLabel} onChange={e=>setNewLabel(e.target.value)} placeholder="Inspection label"/>
-       <button className="btn primary" disabled={busy==='inspection'||newLabel.trim().length<2}>Create</button><button type="button" className="btn outline" onClick={()=>setNewLabel(null)}>Cancel</button></form>}</div>
+      <button className="btn outline" disabled={uploading||!site} onClick={()=>setCreating(true)}><Plus size={14}/>New inspection</button></div>
+     {creating&&site&&<InspectionDialog site={site} onClose={()=>setCreating(false)} onSaved={async x=>{await onChanged();setInspectionId(x.id)}}/>}</div>
     {inspection&&<div className="up-target-type"><small>Tower type</small>
      <div className="up-seg" role="radiogroup" aria-label="Tower type">{(['lattice','monopole'] as const).map(t=><button key={t} type="button" role="radio" aria-checked={towerType===t}
       className={towerType===t?'on':''} disabled={uploading||busy==='tower'} onClick={()=>setTower(t)}>{t==='lattice'?'Lattice':'Monopole'}</button>)}</div>

@@ -14,4 +14,5 @@ import './profile.css';
 import './upload.css';
 import './training.css';
 import './photoview.css';
+import './people.css';
 import './style.css';
