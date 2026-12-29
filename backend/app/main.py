@@ -161,6 +161,9 @@ def _upload_place(db,inspection_id):
         site=db.get(Site,inspection.site_id);return site.code if site else None
     finally:db.close()
 
+def fast_json(x):
+    """The JSON FastAPI would send, for large answers: its converter visits every value in Python and took most of the time."""
+    return Response(json.dumps(x,default=jsonable_encoder,ensure_ascii=False,allow_nan=False,separators=(',',':')),media_type='application/json')
 def to_dict(x): return {c.name:getattr(x,c.name) for c in x.__table__.columns}
 SITE_STATUSES={'active','maintenance','decommissioned','archived'}
 class SiteIn(BaseModel):
@@ -1136,11 +1139,13 @@ def site_inventory(site_id:int,inspection_id:int|None=None,db:Session=Depends(ge
     if not site:raise HTTPException(404,'Site not found')
     insp=db.scalars(select(Inspection).where(Inspection.site_id==site_id).order_by(Inspection.id.desc())).all()
     ids=[i.id for i in insp if inspection_id in (None,i.id)]
-    allm=db.scalars(select(Media).where(Media.inspection_id.in_(ids)).order_by(Media.inspection_id.desc(),Media.id)).all();names={m.id:m.filename for m in allm}
+    # plain rows, not ORM objects: a tower has thousands of photos
+    allm=db.execute(select(Media.id,Media.inspection_id,Media.filename,Media.storage_key,Media.content_type,Media.parent_media_id,Media.frame_index,Media.frame_time)
+                    .where(Media.inspection_id.in_(ids)).order_by(Media.inspection_id.desc(),Media.id)).all();names={m.id:m.filename for m in allm}
     media=[m for m in allm if m.content_type.startswith('image/')]
     reviews={r.media_id:r for r in db.scalars(select(ImageReview).where(ImageReview.inspection_id.in_(ids),ImageReview.frame_index==0)).all()}
     items={}
-    for a in db.scalars(select(Annotation).where(Annotation.review_id.in_([r.id for r in reviews.values()])).order_by(Annotation.id)).all():items.setdefault(a.media_id,[]).append(to_dict(a))
+    for a in db.execute(select(Annotation.__table__).where(Annotation.review_id.in_([r.id for r in reviews.values()])).order_by(Annotation.id)).mappings():items.setdefault(a['media_id'],[]).append(dict(a))
     by_class,grades,makers,defect_types,verified={},Counter(),Counter(),Counter(),Counter()
     images=[]
     for m in media:
@@ -1156,10 +1161,10 @@ def site_inventory(site_id:int,inspection_id:int|None=None,db:Session=Depends(ge
                        'reviewed_at':r.reviewed_at if r else None,'workflow':r.workflow if r else None,'notes':r.notes if r else '',
                        'image_width':its[0]['image_width'] if its else None,'image_height':its[0]['image_height'] if its else None,'items':its})
     issues=sum(grades[g] for g in ('Fair','Poor','Critical'))
-    return {'site':to_dict(site),'inspections':[to_dict(i) for i in insp],'images':images,'summary':{
+    return fast_json({'site':to_dict(site),'inspections':[to_dict(i) for i in insp],'images':images,'summary':{
         'images_total':len(images),'images_approved':sum(i['status']=='approved' for i in images),'items':sum(len(i['items']) for i in images),
         'items_with_defects':issues,'grades':dict(grades),'manufacturers':dict(makers.most_common()),'defect_types':dict(defect_types.most_common()),'verified':dict(verified),
-        'by_class':sorted(({**c,'manufacturers':dict(c['manufacturers'].most_common()),'grades':dict(c['grades'])} for c in by_class.values()),key=lambda c:-c['count'])}}
+        'by_class':sorted(({**c,'manufacturers':dict(c['manufacturers'].most_common()),'grades':dict(c['grades'])} for c in by_class.values()),key=lambda c:-c['count'])}})
 def _flight_photos(photos):
     """At most RECON_MAX_IMAGES photos, spread evenly over the whole flight (file-name order = capture order), so a long
     flight is not cut to its first part. Stored as the build job's media_ids, which every later step (build, scale,
@@ -1976,5 +1981,7 @@ if (DIST/'index.html').is_file():
     def web_app(path:str):
         if path.startswith(('api/','uploads/','recon/','vendor-refs/')):raise HTTPException(404,'Not found')
         f=(DIST/path).resolve()
-        if path and f.is_file() and DIST in f.parents:return FileResponse(f)
+        hashed=path.startswith('assets/')  # Vite puts a content hash in these names: a changed file has a new name
+        if path and f.is_file() and DIST in f.parents:return FileResponse(f,headers={'Cache-Control':'public, max-age=31536000, immutable'} if hashed else None)
+        if hashed:raise HTTPException(404,'Not found',headers={'Cache-Control':'no-store'})  # a page of an earlier deployment: never answer with index.html
         return FileResponse(DIST/'index.html',headers={'Cache-Control':'no-cache'})  # client-side routes (/twin, /reconstruction ...)

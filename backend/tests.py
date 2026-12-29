@@ -1195,6 +1195,15 @@ def test_chunked_upload_local_and_bucket(monkeypatch):
         m = client.post(f"/api/v1/chunked-uploads/{v['upload_id']}/complete").json()
         assert m['content_type'] == 'video/mp4' and fake.o['uploads/' + m['storage_key']] == data
 
+def test_web_app_files_are_cached_by_name(tmp_path):
+    """Hashed files are cached for good; the page itself never; a file of an earlier deployment is a 404, not index.html."""
+    import os, subprocess, sys
+    (tmp_path / 'assets').mkdir(); (tmp_path / 'index.html').write_text('<html>'); (tmp_path / 'assets' / 'a-1.js').write_text('1'); (tmp_path / 'logo.txt').write_text('x')
+    code = ("from fastapi.testclient import TestClient; from app.main import app; c = TestClient(app)\n"
+            "for p in ('/', '/twin', '/assets/a-1.js', '/assets/old-0.js', '/logo.txt'):\n r = c.get(p); print(r.status_code, r.headers.get('cache-control', '-').replace(' ', ''))")
+    out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, cwd=Path(__file__).parent, env={**os.environ, 'FRONTEND_DIST': str(tmp_path)})
+    assert out.stdout.split('\n')[:5] == ['200 no-cache', '200 no-cache', '200 public,max-age=31536000,immutable', '404 no-store', '200 -'], out.stdout + out.stderr
+
 def test_server_processes_share_state():
     """Nothing a later request needs may live in one process: a second process sees the upload and signs the same links."""
     import subprocess, sys
