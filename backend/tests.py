@@ -1,4 +1,5 @@
 import math, pytest, time
+from pathlib import Path
 from fastapi.testclient import TestClient
 from app.main import app
 
@@ -149,9 +150,19 @@ def test_approve_image_annotations():
         status={d['id']:d['review_status'] for d in client.get(f"/api/v1/inspections/{i['id']}/detections").json()}
         assert status=={keep:'accepted',edit:'corrected',drop:'rejected'}
         assert 'qc_new_part' in [c['name'] for c in client.get('/api/v1/classes').json()]
+        # the approved boxes are saved beside the image as a YOLO training label (class cx cy w h, normalised)
+        from app.main import ROOT
+        img=ROOT/client.get(f"/api/v1/inspections/{i['id']}/media").json()[0]['url'].removeprefix('/uploads/')
+        label=img.with_suffix('.txt');assert label.is_file()
+        rows=[l.split() for l in label.read_text().splitlines()]
+        assert rows[0]==[str(a[0]['class_id']),'0.300000','0.375000','0.400000','0.500000']
+        assert len(rows)==3 and rows[2]==[str(a[2]['class_id']),'0.775000','0.937500','0.350000','0.125000']
+        names=(img.parent/'classes.txt').read_text().splitlines()
+        assert names[a[0]['class_id']]=='qc_antenna' and names[a[2]['class_id']]=='qc_new_part'
         # re-approving replaces the set; QC can approve an image as having no objects
         r=client.put(f"/api/v1/media/{m['id']}/annotations",json={'workflow':'manual_qc','image_width':100,'image_height':80,'boxes':[]})
         assert r.json()['annotations']==[] and r.json()['review']['workflow']=='manual_qc'
+        assert label.read_text()==''  # a reviewed negative: empty label file
         assert len(client.get(f"/api/v1/inspections/{i['id']}/reviews").json())==1
         bad=client.put(f"/api/v1/media/{m['id']}/annotations",json={'image_width':100,'image_height':80,'boxes':[{'class_name':'x','x1':5,'y1':5,'x2':5.5,'y2':40}]})
         assert bad.status_code==422 and len(client.get(f"/api/v1/media/{m['id']}/annotations").json()['annotations'])==0
@@ -760,7 +771,7 @@ def test_remote_gpu_worker_runs_queued_work(monkeypatch):
     from app.database import SessionLocal
     from app.models import WorkerTask, Job, Detection
     monkeypatch.setattr(gpu, 'REMOTE', True); monkeypatch.setattr(gpu, 'TOKEN', 'tok'); monkeypatch.setattr(gpu, 'CALL_TIMEOUT', 20)
-    caps = {'detector': {'status': 'ready', 'model': 'w/best.pt', 'classes': {'0': 'rru'}}, 'reconstruction': {'status': 'ready'}, 'gpu': 'Test GPU'}
+    caps = {'detector': {'status': 'ready', 'model': 'w/best.pt', 'classes': {'2': 'rru', '40': 'worker_only_class'}}, 'reconstruction': {'status': 'ready'}, 'gpu': 'Test GPU'}
     monkeypatch.setattr(worker, 'capabilities', lambda: caps)
     monkeypatch.setattr(tasks.detector, 'detect', lambda path, save, tower=None: [(None, 640, 480, [{'class_id': 0, 'class_name': 'rru', 'confidence': .9, 'x1': 1, 'y1': 2, 'x2': 30, 'y2': 40}])])
     stop = threading.Event(); monkeypatch.setattr(worker, '_stop', stop)
@@ -771,7 +782,8 @@ def test_remote_gpu_worker_runs_queued_work(monkeypatch):
         wc = TestClient(app, headers={'X-Worker-Token': 'tok'})
         assert wc.post('/api/v1/worker/claim', json={'name': 'test-gpu', 'info': caps}).status_code == 204  # heartbeat, nothing queued
         assert client.get('/health').json()['worker']['online'] and client.get('/api/v1/detector').json()['status'] == 'ready'
-        assert {'id': 0, 'name': 'rru'} in client.get('/api/v1/classes').json()  # class list reported by the worker
+        cl = client.get('/api/v1/classes').json()  # the worker's model classes join the fixed list; listed ones keep their id
+        assert {'id': 2, 'name': 'rru'} in cl and {'id': 40, 'name': 'worker_only_class'} in cl
         lanes = [threading.Thread(target=worker.lane_loop, args=(l, wc), daemon=True) for l in ('quick', 'long')]
         for t in lanes: t.start()
         try:
@@ -2769,3 +2781,138 @@ def test_monopole_and_lattice_fits_are_not_compared():
         db.add(StructureFit(structure_id=S.id, model_id=b, inspection_id=i2, fitter_version='v', status='ok', params=_lattice_params(), geometry=geo)); db.commit()
         v = client.get(f'/api/v1/models/{b}/structures').json()['structures'][0]
         assert v['previous'] is None and 'another tower type' in v['previous_reason']
+
+def test_training_fine_tunes_on_approved_images(monkeypatch):
+    """A training run builds a YOLO dataset from QC-approved images + their label files, trains (Ultralytics stubbed),
+    records per-epoch metrics, saves the weights and can make best.pt a detection model."""
+    from types import SimpleNamespace as NS
+    from app import training, detector, main
+    from app.main import ROOT
+    seen={}
+    def fake_train(source,data_yaml,project,name,args,on_epoch,on_batch):
+        seen.update(source=source,data=data_yaml.read_text(),args=args)
+        ds=data_yaml.parent;seen['train_labels']=sorted(p.read_text() for p in (ds/'labels'/'train').glob('*.txt'))
+        seen['val_images']=len(list((ds/'images'/'val').iterdir()))
+        work=project/name;(work/'weights').mkdir(parents=True,exist_ok=True)
+        for e in range(2):
+            t=NS(epoch=e,epochs=args['epochs'],metrics={'metrics/mAP50(B)':.5+e*.1,'metrics/mAP50-95(B)':.3+e*.1,'metrics/precision(B)':.6,'metrics/recall(B)':.4},
+                 tloss=None,stop=False,train_loader=[0,0],label_loss_items=lambda *a,**k:{})
+            on_batch(t);on_epoch(t)
+        (work/'weights'/'best.pt').write_bytes(b'best');(work/'weights'/'last.pt').write_bytes(b'last')
+        (work/'results.csv').write_text('epoch,train/box_loss,metrics/mAP50(B),metrics/mAP50-95(B)\n1,1.2,0.5,0.3\n2,1.0,0.6,0.4\n')
+        (work/'results.png').write_bytes(b'png')
+    monkeypatch.setattr(training,'_ultralytics_train',fake_train)
+    monkeypatch.setattr(main,'training_info',lambda:{'status':'ready','sources':[],'gpu':None})
+    with TestClient(app) as client:
+        i=client.post('/api/v1/inspections',json={'site_id':1,'label':'Training set'}).json()
+        media=[client.post(f"/api/v1/inspections/{i['id']}/media",files={'file':(f't{k}.png',b'\x89PNG\r\n\x1a\n'+bytes([k]),'image/png')}).json() for k in range(3)]
+        boxes=[[{'class_name':'train_antenna','x1':10,'y1':10,'x2':50,'y2':50}],[{'class_name':'train_rru','x1':0,'y1':0,'x2':20,'y2':40}],[]]
+        for m,b in zip(media,boxes):
+            assert client.put(f"/api/v1/media/{m['id']}/annotations",json={'workflow':'manual_qc','image_width':100,'image_height':80,'boxes':b}).status_code==200
+        opts=client.get('/api/v1/training/options').json()
+        assert {'epochs','imgsz','batch','lr0','optimizer','mosaic','val_fraction'}<=set(opts['defaults'])
+        assert any(x['id']==i['id'] and x['images']==3 for x in opts['inspections'])
+        ds=client.get(f"/api/v1/training/dataset?inspection_ids={i['id']}").json()
+        assert ds['images']==3 and ds['negatives']==1 and ds['boxes']==2
+        # bad settings are refused before anything starts
+        assert client.post('/api/v1/training/runs',json={'source_model':'yolo11n.pt','inspection_ids':[i['id']],'params':{'epochs':0}}).status_code==422
+        assert client.post('/api/v1/training/runs',json={'source_model':'yolo11n.pt','inspection_ids':[i['id']],'params':{'nope':1}}).status_code==422
+        src=training.TRAIN_DIR.parent/'source.pt';src.parent.mkdir(parents=True,exist_ok=True);src.write_bytes(b'src')
+        r=client.post('/api/v1/training/runs',json={'name':'test run','source_model':str(src),'inspection_ids':[i['id']],'params':{'epochs':2,'lr0':0.002,'optimizer':'AdamW','val_fraction':0.3}})
+        assert r.status_code==202,r.text
+        run=client.get(f"/api/v1/training/runs/{r.json()['id']}").json()
+        assert run['status']=='completed',run['detail']
+        assert run['name']=='test-run' and run['best_path']=='runs/test-run/weights/best.pt' and run['metrics']['mAP50']==0.6 and run['best_epoch']==2
+        assert seen['source']==str(src) and seen['args']['lr0']==0.002 and seen['args']['optimizer']=='AdamW' and seen['args']['epochs']==2 and 'val_fraction' not in seen['args']
+        assert 'train_antenna' in seen['data'] and 'nc:' in seen['data'] and seen['val_images']==1
+        assert sum(1 for t in seen['train_labels'] if t.strip())>=1 and len(seen['train_labels'])==2
+        assert run['dataset']['train']==2 and run['dataset']['val']==1 and run['dataset']['negatives']==1
+        assert client.get(f"/api/v1/training/runs/{run['id']}/files/weights/best.pt").content==b'best'
+        assert client.get(f"/api/v1/training/runs/{run['id']}/files/weights/other.pt").status_code==404
+        assert any(s['kind']=='trained' and s['id'].endswith('best.pt') for s in training.source_models())
+        # use it for detection: the old lattice model is backed up
+        detector.MODELS_DIR.mkdir(parents=True,exist_ok=True);(detector.MODELS_DIR/'lattice.pt').write_bytes(b'old')
+        a=client.post(f"/api/v1/training/runs/{run['id']}/activate",json={'tower_type':'lattice'})
+        assert a.status_code==200,a.text
+        assert (detector.MODELS_DIR/'lattice.pt').read_bytes()==b'best' and Path(a.json()['backup']).read_bytes()==b'old'
+        assert a.json()['run']['activated_as'][0]['tower_type']=='lattice'
+        (detector.MODELS_DIR/'lattice.pt').unlink();Path(a.json()['backup']).unlink()
+        assert client.post(f"/api/v1/training/runs/{run['id']}/cancel").status_code==409
+        assert client.delete(f"/api/v1/training/runs/{run['id']}?files=true").status_code==204
+        assert not (training.TRAIN_DIR/'runs'/'test-run').exists()
+
+def test_training_cancel_stops_after_the_epoch(monkeypatch):
+    from types import SimpleNamespace as NS
+    from app import training, main
+    from app.database import SessionLocal
+    from app.models import TrainingRun
+    epochs_run=[]
+    def fake_train(source,data_yaml,project,name,args,on_epoch,on_batch):
+        work=project/name;(work/'weights').mkdir(parents=True,exist_ok=True)
+        for e in range(args['epochs']):
+            if e==1:  # someone presses Stop during epoch 2
+                with SessionLocal() as db:r=db.scalar(select_run(name));r.status='cancelling';db.commit()
+            t=NS(epoch=e,epochs=args['epochs'],metrics={},tloss=None,stop=False,train_loader=[0],label_loss_items=lambda *a,**k:{})
+            on_epoch(t);epochs_run.append(e)
+            if t.stop:break
+        (work/'weights'/'last.pt').write_bytes(b'last');(work/'weights'/'best.pt').write_bytes(b'best')
+    from sqlalchemy import select
+    select_run=lambda name:select(TrainingRun).where(TrainingRun.name==name)
+    monkeypatch.setattr(training,'_ultralytics_train',fake_train)
+    monkeypatch.setattr(main,'training_info',lambda:{'status':'ready'})
+    with TestClient(app) as client:
+        i=client.post('/api/v1/inspections',json={'site_id':1,'label':'Cancel set'}).json()
+        for k in range(2):
+            m=client.post(f"/api/v1/inspections/{i['id']}/media",files={'file':(f'c{k}.png',b'\x89PNG\r\n\x1a\n'+bytes([k+7]),'image/png')}).json()
+            client.put(f"/api/v1/media/{m['id']}/annotations",json={'workflow':'manual_qc','image_width':10,'image_height':10,'boxes':[{'class_name':'c','x1':1,'y1':1,'x2':5,'y2':5}]})
+        src=training.TRAIN_DIR.parent/'source.pt';src.parent.mkdir(parents=True,exist_ok=True);src.write_bytes(b'src')
+        r=client.post('/api/v1/training/runs',json={'source_model':str(src),'tower_type':None,'inspection_ids':[i['id']],'params':{'epochs':10}}).json()
+        run=client.get(f"/api/v1/training/runs/{r['id']}").json()
+        assert epochs_run==[0,1] and run['status']=='cancelled' and run['best_path']
+        client.delete(f"/api/v1/training/runs/{r['id']}?files=true")
+
+def test_class_list_is_fixed_and_new_classes_get_the_next_id():
+    from app import classes as fixed
+    with TestClient(app) as client:
+        rows=client.get('/api/v1/classes?counts=true').json()
+        assert [r['name'] for r in rows[:16]]==fixed.DEFAULT and [r['id'] for r in rows[:16]]==list(range(16))
+        assert {'approved_boxes','detections','in_model'}<=set(rows[0])
+        nxt=max(r['id'] for r in rows)+1
+        r=client.post('/api/v1/classes',json={'name':'  Grounding   Cable '})
+        assert r.status_code==201 and r.json()=={'id':nxt,'name':'Grounding Cable'}
+        assert client.post('/api/v1/classes',json={'name':'grounding cable'}).status_code==409
+        assert client.post('/api/v1/classes',json={'name':'   '}).status_code==422
+        assert client.get('/api/v1/classes').json()[-1]=={'id':nxt,'name':'Grounding Cable'}
+        # a reviewer approving a box with a brand-new class name registers it with the following id
+        i=client.post('/api/v1/inspections',json={'site_id':1,'label':'New class'}).json()
+        m=client.post(f"/api/v1/inspections/{i['id']}/media",files={'file':('n.png',b'\x89PNG\r\n\x1a\n\x05','image/png')}).json()
+        a=client.put(f"/api/v1/media/{m['id']}/annotations",json={'workflow':'manual_qc','image_width':10,'image_height':10,'boxes':[
+            {'class_name':'Earthing Bar','x1':1,'y1':1,'x2':5,'y2':5},{'class_name':'bolts','x1':2,'y1':2,'x2':6,'y2':6}]}).json()['annotations']
+        assert a[0]['class_id']==nxt+1 and a[1]['class_id']==8
+        assert {'id':nxt+1,'name':'Earthing Bar'} in client.get('/api/v1/classes').json()
+        from app.main import ROOT
+        img=ROOT/client.get(f"/api/v1/inspections/{i['id']}/media").json()[0]['url'].removeprefix('/uploads/')
+        assert img.with_suffix('.txt').read_text().split('\n')[0].split()[0]==str(nxt+1)
+        names=(img.parent/'classes.txt').read_text().splitlines()
+        assert names[:16]==fixed.DEFAULT and names[nxt+1]=='Earthing Bar'
+
+def test_stratified_split_and_rare_class_balancing():
+    from app import training
+    # 100 images: class 0 everywhere (like bolts), class 1 in 10 images, class 2 in 3, class 3 in 1, 5 negatives
+    items=[{'id':i,'classes':{0:20,**({1:2} if i<10 else {}),**({2:1} if 10<=i<13 else {}),**({3:1} if i==13 else {})}} for i in range(95)]+[{'id':100+i,'classes':{}} for i in range(5)]
+    split=training.split_items(items,0.2,0,'stratified')
+    assert sum(1 for s in split.values() if s=='val')==20
+    val=lambda c:sum(1 for x in items if c in x['classes'] and split[x['id']]=='val')
+    assert val(1)==2 and val(2)==1 and val(0)==19  # every class with 2+ images has its share in validation
+    assert sum(1 for x in items if 3 in x['classes'] and split[x['id']]=='train')==1  # a single-image class trains
+    assert training.split_items(items,0.2,0,'stratified')==split and training.split_items(items,0.2,1,'stratified')!=split  # seeded
+    train=[x for x in items if split[x['id']]=='train']
+    rep=training.repeat_factors(train,0.3,5,0)
+    assert all(rep[x['id']]==1 for x in train if set(x['classes'])<={0})  # common class: no repeats
+    assert all(rep[x['id']]>=4 for x in train if 2 in x['classes'] or 3 in x['classes']) and max(rep.values())<=5
+    _,_,report=training.plan(items,training.clean_params({}),['bolts','cabinets','ladder','fence'])
+    rows={r['name']:r for r in report['classes']}
+    assert rows['ladder']['train_images_balanced']>rows['ladder']['train_images'] and rows['bolts']['train_images_balanced']>=rows['bolts']['train_images']
+    assert any('fence: only 1 image' in w for w in report['warnings'])
+    none=training.plan(items,training.clean_params({'balance':'none','split_method':'random'}),['a','b','c','d'])[2]
+    assert none['totals']['train']==none['totals']['train_balanced']==80

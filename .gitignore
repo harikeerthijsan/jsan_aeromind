@@ -23,3 +23,6 @@ backend/railway-login.txt
 # local development copy: bucket settings + dev/ namespace (contains keys)
 backend/storage.env
 backend/storage-cache/
+# Python environments and trained detection weights (kept on the GPU machine)
+venv/
+backend/models/*.pt

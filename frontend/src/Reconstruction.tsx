@@ -6,7 +6,7 @@ import StructureLayer,{structureFocus,CadLayers} from './StructureLayer';
 import ViewToolbar,{ColourMode,ViewMode} from './ViewToolbar';
 import * as THREE from 'three';import {PLYLoader} from 'three/examples/jsm/loaders/PLYLoader.js';
 import {Box,Play,AlertTriangle,Download,Camera,Image as ImageIcon,Film,CheckCircle2,Layers,Maximize,Minimize,X} from 'lucide-react';
-import {API,request,Inspection,Job,Media,RegistrationCandidate,StructureView,CadScene,getAuthToken} from './api';
+import {API,request,Inspection,Job,Media,RegistrationCandidate,StructureView,CadScene,getAuthToken} from './api';import {toast} from './toast';
 import {fetchChunked} from './chunked';
 
 // 3D models built by COLMAP photogrammetry (backend app/reconstruct.py)
@@ -288,8 +288,8 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
  useEffect(()=>{const h=()=>setFull(!!document.fullscreenElement);document.addEventListener('fullscreenchange',h);return()=>document.removeEventListener('fullscreenchange',h)},[]);
  const done=models.filter(m=>m.status==='completed'),model=models.find(m=>m.id===selected&&m.status==='completed')||done[0],q=model?.quality||{};
  const photos=media.filter(m=>m.parent_media_id==null&&m.content_type.startsWith('image/')).length,videos=media.filter(m=>m.content_type.startsWith('video/')).length;
- async function densify(m:Model3D){setError('');try{await request(`/api/v1/models/${m.id}/densify`,{method:'POST'});onChanged()}catch(e){setError(String(e))}}
- async function build(){if(!inspection)return;setError('');try{await request(`/api/v1/inspections/${inspection.id}/reconstruct?dense=${dense}`,{method:'POST'});onChanged()}catch(e){setError(String(e))}}
+ async function densify(m:Model3D){setError('');try{await request(`/api/v1/models/${m.id}/densify`,{method:'POST'});toast.success('Dense model build started');onChanged()}catch(e){setError(String(e));toast.error('Dense build could not start',e)}}
+ async function build(){if(!inspection)return;setError('');try{await request(`/api/v1/inspections/${inspection.id}/reconstruct?dense=${dense}`,{method:'POST'});toast.success('3D reconstruction started',dense?'Dense + mesh':'Sparse');onChanged()}catch(e){setError(String(e));toast.error('3D reconstruction could not start',e)}}
  const ready=info?.status==='ready',enough=photos>=3||videos>0;
  const placed=q.registered_images!=null&&q.images_total?q.registered_images/q.images_total:null;
  return <div className="viewer-shell recon-shell" ref={shell}>

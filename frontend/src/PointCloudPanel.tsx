@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {AlertTriangle,Box,CheckCircle2,FileBox,Trash2,UploadCloud,X} from 'lucide-react';
-import {request,uploadChunked} from './api';
+import {request,uploadChunked} from './api';import {toast} from './toast';
 import './pointcloud.css';
 
 /** Optional point cloud for an inspection (LiDAR / photogrammetry export). When present, "Build 3D model from point
@@ -23,23 +23,23 @@ export default function PointCloudPanel({inspectionId,inspectionLabel,onBuilt,on
  useEffect(()=>{setFiles([]);setError('');setNote('');load();return()=>abort.current?.abort()},[inspectionId]);
  const preparing=files.some(f=>f.copc_status==='queued'||f.copc_status==='converting');
  useEffect(()=>{if(!preparing)return;const t=setInterval(load,10000);return()=>clearInterval(t)},[preparing,inspectionId]);  // conversion runs on the GPU worker
- async function convert(f:PointCloudFile){setError('');try{await request(`/api/v1/pointclouds/${f.id}/convert`,{method:'POST'});load()}catch(e){setError(String((e as Error).message||e))}}
+ async function convert(f:PointCloudFile){setError('');try{await request(`/api/v1/pointclouds/${f.id}/convert`,{method:'POST'});toast.success('Viewer copy queued',f.filename);load()}catch(e){setError(String((e as Error).message||e));toast.error('Could not start the conversion',e)}}
  async function choose(list:FileList|File[]|null){if(!list||!list.length||!inspectionId)return;const chosen=Array.from(list);setError('');setNote('');setBusy('upload');
   const ctl=new AbortController();abort.current=ctl;const done:PointCloudFile[]=[];
   try{for(const [i,f] of chosen.entries()){setProgress({name:f.name,loaded:0,total:f.size,n:i+1,of:chosen.length});
     done.push(await uploadChunked<PointCloudFile>(inspectionId,'pointcloud',f,(loaded,total)=>setProgress({name:f.name,loaded,total,n:i+1,of:chosen.length}),ctl.signal))}
-   setNote(`${done.length} file${done.length===1?'':'s'} uploaded.${hideBuild?'':' Build the 3D model when all tiles are in.'}`)}
+   setNote(`${done.length} file${done.length===1?'':'s'} uploaded.${hideBuild?'':' Build the 3D model when all tiles are in.'}`);toast.success(`${done.length} point cloud file${done.length===1?'':'s'} uploaded`)}
   catch(e){if((e as Error).name==='AbortError'){  // cancelled: remove what this batch already stored
      await Promise.all(done.map(f=>request(`/api/v1/pointclouds/${f.id}`,{method:'DELETE'}).catch(()=>{})));
-     setNote(`Upload cancelled${done.length?` · ${done.length} uploaded file${done.length===1?'':'s'} removed`:''}.`)}
-   else setError(String((e as Error).message||e))}
+     setNote(`Upload cancelled${done.length?` · ${done.length} uploaded file${done.length===1?'':'s'} removed`:''}.`);toast.info('Upload cancelled')}
+   else{setError(String((e as Error).message||e));toast.error('Point cloud upload failed',e)}}
   finally{abort.current=null;setBusy('');setProgress(null);load()}}
  async function remove(f:PointCloudFile){if(!confirm(`Delete ${f.filename} (${mb(f.size_bytes)}) from storage?${f.role==='cloud'?' Its full LiDAR viewer copy is deleted too.':''}
 
-This cannot be undone.`))return;setBusy('remove');try{await request(`/api/v1/pointclouds/${f.id}`,{method:'DELETE'});load()}catch(e){setError(String((e as Error).message||e))}finally{setBusy('')}}
+This cannot be undone.`))return;setBusy('remove');try{await request(`/api/v1/pointclouds/${f.id}`,{method:'DELETE'});toast.success('Point cloud deleted',f.filename);load()}catch(e){setError(String((e as Error).message||e));toast.error('Could not delete the point cloud',e)}finally{setBusy('')}}
  async function build(){if(!inspectionId)return;setBusy('build');setError('');
-  try{await buildFromPointCloud(inspectionId);setNote('3D model build started: follow it on 3D Reconstruction.');onBuilt?.()}
-  catch(e){setError(String((e as Error).message||e))}finally{setBusy('')}}
+  try{await buildFromPointCloud(inspectionId);setNote('3D model build started: follow it on 3D Reconstruction.');toast.success('3D model build started');onBuilt?.()}
+  catch(e){setError(String((e as Error).message||e));toast.error('3D model build could not start',e)}finally{setBusy('')}}
  const clouds=files.filter(f=>f.role==='cloud');
  if(!inspectionId)return <div className="pc-panel"><p className="muted">Create an inspection for this tower first.</p></div>;
  return <div className={'pc-panel'+(compact?' compact':'')+(embedded?' embedded':'')}>

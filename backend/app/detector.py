@@ -3,8 +3,15 @@ from importlib.util import find_spec
 from pathlib import Path
 # One YOLO model per tower type, in YOLO_MODELS_DIR as <type>.pt (lattice.pt, monopole.pt). YOLO_MODEL_PATH stays the
 # lattice model's fallback (it was the only model before tower types).
-MODELS_DIR = Path(os.getenv('YOLO_MODELS_DIR', 'D:/TowerYOLO/models'))
-MODEL_PATH = os.getenv('YOLO_MODEL_PATH', '')
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+def backend_path(value: str) -> Path:
+    """A configured path; a relative one (e.g. `models`) is taken from the backend folder, not the working directory."""
+    p = Path(value).expanduser()
+    return p if p.is_absolute() else BACKEND_DIR / p
+
+MODELS_DIR = backend_path(os.getenv('YOLO_MODELS_DIR') or 'models')  # default: backend/models/{lattice,monopole}.pt
+MODEL_PATH = str(backend_path(os.getenv('YOLO_MODEL_PATH'))) if os.getenv('YOLO_MODEL_PATH') else ''
 TOWER_TYPES = ('lattice', 'monopole')
 DEFAULT_TYPE = 'lattice'
 IMGSZ = int(os.getenv('YOLO_IMGSZ', '1920'))

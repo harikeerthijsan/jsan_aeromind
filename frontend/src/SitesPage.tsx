@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,Archive,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
-import {Site,request,json} from './api';
+import {Site,request,json} from './api';import {toast} from './toast';
 import {LocationPicker,SitesMap} from './SiteMap';
 import './sites.css';
 
@@ -42,8 +42,8 @@ function TowerForm({site,others,onClose,onSaved}:{site:Site|null;others:Site[];o
  const set=(k:keyof Form)=>(e:React.ChangeEvent<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>)=>setF({...f,[k]:e.target.value});
  const field=(k:keyof Form,label:string,props:React.InputHTMLAttributes<HTMLInputElement>={})=><label className={'st-field'+(touched&&errors[k]?' bad':'')}><span>{label}</span><input value={f[k]} onChange={set(k)} {...props}/>{touched&&errors[k]&&<small>{errors[k]}</small>}</label>;
  async function save(){setTouched(true);if(bad)return;setSaving(true);setError('');
-  try{const saved=site?await request<Site>(`/api/v1/sites/${site.id}`,json('PATCH',payload(f,true))):await request<Site>('/api/v1/sites',json('POST',payload(f,false)));onSaved(saved)}
-  catch(e){setError(errText(e))}finally{setSaving(false)}}
+  try{const saved=site?await request<Site>(`/api/v1/sites/${site.id}`,json('PATCH',payload(f,true))):await request<Site>('/api/v1/sites',json('POST',payload(f,false)));toast.success(site?'Tower updated':'Tower added',`${saved.code} · ${saved.name}`);onSaved(saved)}
+  catch(e){setError(errText(e));toast.error(site?'Could not save the tower':'Could not add the tower',e)}finally{setSaving(false)}}
  useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose]);
  return <div className="st-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><form className="st-modal" onSubmit={e=>{e.preventDefault();save()}}>
   <div className="st-modal-head"><div className="st-modal-icon"><RadioTower size={18}/></div><div><h2>{site?`Edit ${site.code}`:'Add tower'}</h2><small>{site?'Update the site record. Inspections and their data are not affected.':'Register a tower site; inspections, uploads and 3D models are added to it afterwards.'}</small></div><button type="button" className="st-icon-btn" onClick={onClose} aria-label="Close"><X size={18}/></button></div>
@@ -85,7 +85,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
  useEffect(()=>{setRows(null);setError('');setAdding(false);load()},[site.id]);
  useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose]);
  const open=(page:string)=>{select(site.id);go(page)};
- async function addInspection(){if(label.trim().length<2)return;try{await request('/api/v1/inspections',json('POST',{site_id:site.id,label:label.trim()}));setAdding(false);setLabel('');await load();reload()}catch(e){setError(errText(e))}}
+ async function addInspection(){if(label.trim().length<2)return;try{await request('/api/v1/inspections',json('POST',{site_id:site.id,label:label.trim()}));toast.success('Inspection created',label.trim());setAdding(false);setLabel('');await load();reload()}catch(e){setError(errText(e));toast.error('Could not create the inspection',e)}}
  const s=site.stats,archived=site.status==='archived';
  const maps=site.latitude!=null&&site.longitude!=null?`https://www.openstreetmap.org/?mlat=${site.latitude}&mlon=${site.longitude}#map=17/${site.latitude}/${site.longitude}`:null;
  return <div className="st-overlay st-drawer-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><aside className="st-drawer">
@@ -184,14 +184,14 @@ export default function SitesPage({go,selectSite,onChanged,addSignal,canManage}:
     </tr>)}</tbody></table></div>}
   </section>
   {current&&<SiteDrawer site={current} onClose={()=>setOpenId(null)} go={go} select={selectSite} reload={changed} canManage={canManage} onEdit={()=>setForm({site:current})}
-    onArchive={()=>current.status==='archived'?request(`/api/v1/sites/${current.id}`,json('PATCH',{status:'active'})).then(changed).catch(e=>setError(errText(e))):setConfirm({kind:'archive',site:current})}
+    onArchive={()=>current.status==='archived'?request(`/api/v1/sites/${current.id}`,json('PATCH',{status:'active'})).then(()=>{toast.success(`${current.code} restored`);return changed()}).catch(e=>{setError(errText(e));toast.error('Could not restore the tower',e)}):setConfirm({kind:'archive',site:current})}
     onDelete={()=>setConfirm({kind:'delete',site:current})}/>}
   {form&&<TowerForm site={form.site} others={all} onClose={()=>setForm(null)} onSaved={async s=>{setForm(null);await changed();setOpenId(s.id)}}/>}
   {confirm?.kind==='archive'&&<Confirm title={`Archive ${confirm.site.code}?`} action="Archive" onCancel={()=>setConfirm(null)}
     body={<>The tower is hidden from the current list and its inspections, photos, 3D models and findings are kept. You can restore it at any time from <b>Archived</b>.</>}
-    onConfirm={async()=>{await request(`/api/v1/sites/${confirm.site.id}`,json('PATCH',{status:'archived'}));setConfirm(null);await changed()}}/>}
+    onConfirm={async()=>{try{await request(`/api/v1/sites/${confirm.site.id}`,json('PATCH',{status:'archived'}));toast.success(`${confirm.site.code} archived`);setConfirm(null);await changed()}catch(e){toast.error('Could not archive the tower',e)}}}/>}
   {confirm?.kind==='delete'&&<Confirm danger title={`Delete ${confirm.site.code}?`} action="Delete permanently" onCancel={()=>setConfirm(null)}
     body={<>This removes the site record <b>{confirm.site.name}</b>. Only towers without inspections can be deleted.</>}
-    onConfirm={async()=>{await request(`/api/v1/sites/${confirm.site.id}`,{method:'DELETE'});setConfirm(null);setOpenId(null);await changed()}}/>}
+    onConfirm={async()=>{try{await request(`/api/v1/sites/${confirm.site.id}`,{method:'DELETE'});toast.success(`${confirm.site.code} deleted`);setConfirm(null);setOpenId(null);await changed()}catch(e){toast.error('Could not delete the tower',e)}}}/>}
  </>;
 }

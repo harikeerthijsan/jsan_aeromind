@@ -58,7 +58,7 @@ def run_local(name, args):
         with _session() as db: payload = t.prepare(db, **args)
         def progress(stage, pct, detail):
             if t.progress:
-                with _session() as db: t.progress(db, stage, pct, detail, **args)
+                with _session() as db: return t.progress(db, stage, pct, detail, **args)  # False: the job was cancelled
         result = _compute(name)(payload, progress)
         with _session() as db: return t.apply(db, result, **args)
     except Exception as e:
@@ -168,8 +168,8 @@ def task_progress(task_id: int, p: Progress, x_worker_token: str | None = Header
     with _session() as db:
         t = db.get(WorkerTask, task_id)
         if not t or t.status != 'running': raise HTTPException(409, 'Task is not running')
-        if (hooks := TASKS.get(t.kind)) and hooks.progress: hooks.progress(db, p.stage, p.pct, p.detail, **(t.payload or {}))
-    return {'ok': True}
+        go = hooks.progress(db, p.stage, p.pct, p.detail, **(t.payload or {})) if (hooks := TASKS.get(t.kind)) and hooks.progress else None
+    return {'ok': True, 'continue': go is not False}  # False: the job was cancelled; the worker stops it
 
 def _finish(task_id, result, error):
     from .models import WorkerTask

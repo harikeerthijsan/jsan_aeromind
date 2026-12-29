@@ -1,6 +1,7 @@
 import {FormEvent,useMemo,useState} from 'react';
 import {ArrowUpRight,Check,ClipboardCheck,Edit3,KeyRound,LockKeyhole,Mail,MapPin,Monitor,RadioTower,Save,ShieldCheck,UserRound,Users,Video,X} from 'lucide-react';
 import {AuthRole,AuthUser,Inspection,Job,Site,json,request} from './api';
+import {toast} from './toast';
 import {roleAtLeast,roleLabel} from './Auth';
 import './profile.css';
 
@@ -25,7 +26,7 @@ export default function ProfilePage({user,sites,inspections,jobs,go,onUserChange
   :roleAtLeast(user.role,'manager')?[{label:'Manage tower sites',page:'projects',icon:RadioTower},{label:'Create an inspection',page:'inspections',icon:Video}]
   :roleAtLeast(user.role,'inspector')?[{label:'Continue QC review',page:'review',icon:ClipboardCheck},{label:'Open AI detection',page:'detection',icon:ShieldCheck}]
   :[{label:'Explore tower sites',page:'projects',icon:RadioTower},{label:'Open asset inventory',page:'assets',icon:ClipboardCheck}];
- async function save(event:FormEvent){event.preventDefault();const next=name.trim();if(next.length<2)return;setSaving(true);setError('');try{const updated=await request<AuthUser>('/api/v1/auth/me',json('PATCH',{name:next}));onUserChange(updated);setName(updated.name);setEditing(false)}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setSaving(false)}}
+ async function save(event:FormEvent){event.preventDefault();const next=name.trim();if(next.length<2)return;setSaving(true);setError('');try{const updated=await request<AuthUser>('/api/v1/auth/me',json('PATCH',{name:next}));onUserChange(updated);setName(updated.name);setEditing(false);toast.success('Profile updated')}catch(e){setError(e instanceof Error?e.message:String(e));toast.error('Could not update the profile',e)}finally{setSaving(false)}}
  async function copyEmail(){try{await navigator.clipboard.writeText(user.email);setCopied(true);setTimeout(()=>setCopied(false),1600)}catch{setError('Could not copy the email address.')}}
  return <div className="pf-shell">
   <aside className="pf-spine">

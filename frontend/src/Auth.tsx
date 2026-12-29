@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {RadioTower,Eye,EyeOff,ShieldCheck,ArrowRight,CheckCircle2,Users,UserPlus,X,KeyRound} from 'lucide-react';
 import {AuthRole,AuthUser,json,request} from './api';
+import {toast} from './toast';
 
 export const ROLE_LEVEL:Record<AuthRole,number>={viewer:0,inspector:1,manager:2,admin:3};
 export const roleAtLeast=(role:AuthRole,required:AuthRole)=>ROLE_LEVEL[role]>=ROLE_LEVEL[required];
@@ -13,7 +14,7 @@ export function LoginPage({onLogin}:{onLogin:(user:AuthUser,token:string)=>void}
  const [email,setEmail]=useState(''),[password,setPassword]=useState(''),[remember,setRemember]=useState(true),[show,setShow]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [config,setConfig]=useState<AuthConfig|null>(null);
  useEffect(()=>{request<AuthConfig>('/api/v1/auth/config').then(setConfig).catch(()=>setConfig({demo:false,accounts:[],demo_password:null}))},[]);
- async function submit(event:React.FormEvent){event.preventDefault();setBusy(true);setError('');try{const result=await request<LoginResult>('/api/v1/auth/login',json('POST',{email,password,remember}));onLogin(result.user,result.token)}catch(e){setError(e instanceof Error?e.message:'Unable to sign in')}finally{setBusy(false)}}
+ async function submit(event:React.FormEvent){event.preventDefault();setBusy(true);setError('');try{const result=await request<LoginResult>('/api/v1/auth/login',json('POST',{email,password,remember}));onLogin(result.user,result.token)}catch(e){const m=e instanceof Error&&e.message!=='Failed to fetch'?e.message:'Cannot reach the server: is the backend running?';setError(m);toast.error('Sign-in failed',m)}finally{setBusy(false)}}
  function chooseDemo(account:AuthConfig['accounts'][number]){setEmail(account.email);setPassword(config?.demo_password||'');setError('')}
  return <main className="auth-shell">
   <section className="auth-visual">
@@ -45,8 +46,8 @@ export function UsersPage({current}:{current:AuthUser}){
  const [draft,setDraft]=useState({name:'',email:'',role:'viewer' as AuthRole,password:''}),[saving,setSaving]=useState(false);
  const load=()=>{setLoading(true);request<AuthUser[]>('/api/v1/users').then(setUsers).catch(e=>setError(String(e))).finally(()=>setLoading(false))};
  useEffect(load,[]);
- async function create(event:React.FormEvent){event.preventDefault();setSaving(true);setError('');try{await request('/api/v1/users',json('POST',draft));setDraft({name:'',email:'',role:'viewer',password:''});setShowCreate(false);load()}catch(e){setError(e instanceof Error?e.message:String(e))}finally{setSaving(false)}}
- async function update(user:AuthUser,changes:Partial<{name:string;role:AuthRole;active:boolean;password:string}>){setError('');try{const updated=await request<AuthUser>(`/api/v1/users/${user.id}`,json('PATCH',changes));setUsers(list=>list.map(item=>item.id===updated.id?updated:item))}catch(e){setError(e instanceof Error?e.message:String(e))}}
+ async function create(event:React.FormEvent){event.preventDefault();setSaving(true);setError('');try{await request('/api/v1/users',json('POST',draft));toast.success('User created',`${draft.name} · ${draft.email}`);setDraft({name:'',email:'',role:'viewer',password:''});setShowCreate(false);load()}catch(e){setError(e instanceof Error?e.message:String(e));toast.error('Could not create the user',e)}finally{setSaving(false)}}
+ async function update(user:AuthUser,changes:Partial<{name:string;role:AuthRole;active:boolean;password:string}>){setError('');try{const updated=await request<AuthUser>(`/api/v1/users/${user.id}`,json('PATCH',changes));setUsers(list=>list.map(item=>item.id===updated.id?updated:item));toast.success(changes.password?`Password reset for ${updated.name}`:changes.active===false?`${updated.name} deactivated`:changes.active===true?`${updated.name} activated`:`${updated.name} updated`)}catch(e){setError(e instanceof Error?e.message:String(e));toast.error('Could not update the user',e)}}
  function resetPassword(user:AuthUser){const password=prompt(`Set a new password for ${user.name} (minimum 10 characters)`);if(password)update(user,{password})}
  return <div className="users-page">
   <section className="role-summary">{(['viewer','inspector','manager','admin'] as AuthRole[]).map(role=><div key={role} className={`role-card role-${role}`}><span>{roleLabel(role)}</span><b>{users.filter(u=>u.active&&u.role===role).length}</b><p>{roleDescriptions[role]}</p></div>)}</section>

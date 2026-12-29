@@ -285,3 +285,41 @@ class StructureFit(Base):
     source: Mapped[str | None] = mapped_column(String(16), nullable=True)  # null / 'lidar' | 'photos': the cloud it was fitted to
     frame: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # photo models: {'to_viewer': 4x4} from the fit's metres to the viewer
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+class TrainingRun(Base):
+    # Fine-tuning of a YOLO detector on QC-approved images (app/training.py). Weights and plots live in
+    # <YOLO_TRAIN_DIR>/runs/<name>/ on the training machine (and the bucket); paths here are relative to YOLO_TRAIN_DIR.
+    __tablename__ = 'training_runs'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(80), unique=True)
+    tower_type: Mapped[str | None] = mapped_column(String(24), nullable=True)  # lattice | monopole | None (all)
+    source_model: Mapped[str] = mapped_column(String(500))
+    inspection_ids: Mapped[list] = mapped_column(JSON, default=list)
+    params: Mapped[dict] = mapped_column(JSON, default=dict)
+    class_names: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(24), default='queued')  # queued | running | cancelling | completed | cancelled | failed
+    stage: Mapped[str] = mapped_column(String(40), default='queued')
+    progress: Mapped[int] = mapped_column(Integer, default=0)
+    epoch: Mapped[int] = mapped_column(Integer, default=0)
+    epochs: Mapped[int] = mapped_column(Integer, default=0)
+    detail: Mapped[str] = mapped_column(Text, default='')
+    dataset: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    history: Mapped[list] = mapped_column(JSON, default=list)
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    best_epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    best_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    last_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    files: Mapped[list] = mapped_column(JSON, default=list)
+    activated_as: Mapped[list] = mapped_column(JSON, default=list)  # [{'tower_type', 'at', 'path', 'backup'}]
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+class DetectionClass(Base):
+    # The detection class list: id = YOLO class id (app/classes.py). Append-only: ids are never renumbered.
+    __tablename__ = 'detection_classes'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    created_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)

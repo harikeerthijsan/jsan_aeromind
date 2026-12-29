@@ -1,5 +1,5 @@
 import {Fragment,useEffect,useRef,useState} from 'react';import {ScanEye,Play,Image as ImageIcon,Film,AlertTriangle,CheckCircle2,Download} from 'lucide-react';
-import {API,request,Inspection,Job,DetectorInfo,Media} from './api';import AnnotationEditor,{colorOf,isVideo,useReviewData,useDirtyGuard,orderMedia,frameLabel} from './AnnotationEditor';
+import {API,request,Inspection,Job,DetectorInfo,Media} from './api';import {toast} from './toast';import AnnotationEditor,{colorOf,isVideo,useReviewData,useDirtyGuard,orderMedia,frameLabel} from './AnnotationEditor';
 const running=(j?:Job)=>!!j&&['queued','running'].includes(j.status);
 export default function DetectionViewer({inspections,jobs,onChanged}:{inspections:Inspection[];jobs:Job[];onChanged:()=>void}){
  const [inspectionId,setInspectionId]=useState<number|null>(null),[detector,setDetector]=useState<DetectorInfo|null>(null),[mediaId,setMediaId]=useState<number|null>(null),[minConf,setMinConf]=useState(0.25),[hidden,setHidden]=useState<Set<string>>(new Set());
@@ -15,7 +15,7 @@ export default function DetectionViewer({inspections,jobs,onChanged}:{inspection
  const toggle=(name:string)=>setHidden(h=>{const n=new Set(h);n.has(name)?n.delete(name):n.add(name);return n});
  const reviewOf=(id:number)=>reviews.find(r=>r.media_id===id&&r.frame_index===0);
  const idx=current?ordered.indexOf(current):-1,open=(id:number)=>guard(()=>setMediaId(id));
- async function run(){if(!inspection)return;try{await request(`/api/v1/inspections/${inspection.id}/process`,{method:'POST'});onChanged()}catch(e){setError(String(e))}}
+ async function run(){if(!inspection)return;try{await request(`/api/v1/inspections/${inspection.id}/process`,{method:'POST'});toast.success('Detection started',inspection.label);onChanged()}catch(e){setError(String(e));toast.error('Detection could not start',e)}}
  const frames=new Map<number,number>();if(current&&isVideo(current))visible.forEach(d=>frames.set(d.frame_index,(frames.get(d.frame_index)||0)+1));
  const hint=detector?.status!=='ready'?`Detector ${detector?.status.replaceAll('_',' ')||'unavailable'}. Set YOLO_MODEL_PATH on the backend.`:!media.length?'Upload media to this inspection first.':running(job)?'Detection in progress…':!detections.length?'Run detection to see observations.':'No detections above this confidence.';
  const notice=<div className="notice"><AlertTriangle size={17}/>Detections are model observations{detector?.model?` from ${detector.model}`:''}, not verified assets. Fix wrong boxes or classes, then approve to save the reviewed set for this image.</div>;

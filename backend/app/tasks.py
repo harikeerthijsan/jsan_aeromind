@@ -489,4 +489,9 @@ def plain(v):
 
 COMPUTE = {'run_detection': detect, 'run_reconstruction': reconstruct_model, 'run_pointcloud_model': pointcloud_model, 'convert_pointcloud': convert_pointcloud, 'model_scale': model_scale, 'vendor_suggestion': vendor_suggestion,
            'condition_assessment': condition_assessment, 'register_assets': register_assets, 'fit_structures': fit_structures,
-           'model_georef': model_georef}
+           'model_georef': model_georef, 'train_model': lambda payload, progress: _training().train(payload, progress),
+           'activate_trained_model': lambda payload, progress=None: _training().activate(payload, progress)}
+
+def _training():
+    from . import training  # imported on use: ultralytics loads only when a training runs
+    return training

@@ -14,8 +14,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
-from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, now
-from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths
+from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, now
+from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training
+from . import classes as fixed_classes  # the fixed class list (class ids)
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
 from . import auth
 from . import pointcloud as pointcloud_mod
@@ -72,9 +73,10 @@ async def lifespan(app):
     with SessionLocal() as db:
         if not gpu.REMOTE:  # jobs run in-process, so anything still active at startup was cut off by a restart/reload
             db.execute(update(Job).where(Job.status.in_(['queued','running'])).values(status='failed',detail='Interrupted by server restart; re-run processing.'))
-            db.execute(update(Model3D).where(Model3D.status.in_(['queued','running'])).values(status='failed'));db.commit()
+            db.execute(update(Model3D).where(Model3D.status.in_(['queued','running'])).values(status='failed'))
+            db.execute(update(TrainingRun).where(TrainingRun.status.in_(['queued','running','cancelling'])).values(status='failed',detail='Interrupted by server restart; start the training again.'));db.commit()
         if os.getenv('ENABLE_DEMO_SEED','true').lower()=='true': seed(db)
-        auth.seed_users(db)
+        auth.seed_users(db);fixed_classes.seed(db)
     if storage.enabled():  # the reference library is small and listed (not just opened), so keep a full copy
         threading.Thread(target=lambda:storage.fetch_tree(vendor.VENDOR_REFERENCE_DIR),daemon=True).start()
     if os.getenv('MEDIA_LAYOUT_MIGRATION','').lower()=='apply':  # one-time: legacy flat media keys -> sites/<tower>/inspections/...
@@ -713,7 +715,7 @@ def delete_media(media_id:int,db:Session=Depends(get_db)):
         if db.scalar(select(func.count()).select_from(model).where(model.media_id.in_(ids))):
             raise HTTPException(409,f'{m.filename} already has {label}; it can no longer be removed as an upload')
     for x in items:
-        path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path)
+        path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path);yolo_labels.delete_label(path)
         _drop_thumbs(x.id)
     for x in sorted(items,key=lambda x:x.parent_media_id is None):db.delete(x)  # frames before their video
     db.commit();return Response(status_code=204)
@@ -743,7 +745,7 @@ def purge_media(db,items):
         if job and job.kind=='reconstruction' and gone&set(job.media_ids or []):
             m3.quality={**(m3.quality or {}),'photos_removed':int((m3.quality or {}).get('photos_removed',0))+len(gone&set(job.media_ids))};removed['models_affected']+=1
     for x in items:
-        path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path);removed['files']+=1
+        path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path);yolo_labels.delete_label(path);removed['files']+=1
         _drop_thumbs(x.id)
     for x in sorted(items,key=lambda x:x.parent_media_id is None):db.delete(x)  # frames before their video
     db.commit();return removed
@@ -865,15 +867,38 @@ def detections(inspection_id:int,job_id:int|None=None,media_id:int|None=None,cla
     if media_id:q=q.where(Detection.media_id==media_id)
     if class_name:q=q.where(Detection.class_name==class_name)
     return [to_dict(x) for x in db.scalars(q.order_by(Detection.media_id,Detection.frame_index,Detection.confidence.desc())).all()]
+def model_classes():
+    return {int(k):v for k,v in gpu.info('detector',{}).get('classes',{}).items()} if gpu.REMOTE else detector.class_names()
 def class_catalog(db):
-    # model classes first, then any names already used in detections or approved annotations
-    model={int(k):v for k,v in gpu.info('detector',{}).get('classes',{}).items()} if gpu.REMOTE else detector.class_names()
-    names={v:k for k,v in model.items()}
-    for m in (Detection,Annotation):
-        for name,cid in db.execute(select(m.class_name,m.class_id).distinct()):names.setdefault(name,cid)
+    # the class table (app/classes.py): the fixed list in order, then every class added since. A class of the detection
+    # model that is not in the table yet is added (keeping the model's id when it is free).
+    names=fixed_classes.catalog(db)
+    for k,v in sorted(model_classes().items()):
+        if v not in names:
+            try:cid,_=fixed_classes.add(db,v,'detection model',k);names[v]=cid
+            except Exception:db.rollback()
     return names
 @app.get('/api/v1/classes')
-def classes(db:Session=Depends(get_db)):return [{'id':i,'name':n} for n,i in sorted(class_catalog(db).items(),key=lambda x:(x[1],x[0]))]
+def classes(counts:bool=False,db:Session=Depends(get_db)):
+    """Every detection class in id order; counts=true adds approved boxes and model detections per class."""
+    rows=[{'id':i,'name':n} for n,i in sorted(class_catalog(db).items(),key=lambda x:(x[1],x[0]))]
+    if counts:
+        ann=dict(db.execute(select(Annotation.class_name,func.count()).group_by(Annotation.class_name)).all())
+        det=dict(db.execute(select(Detection.class_name,func.count()).group_by(Detection.class_name)).all())
+        model=model_classes();model_names=set(model.values())
+        rows=[r|{'approved_boxes':ann.get(r['name'],0),'detections':det.get(r['name'],0),'in_model':r['name'] in model_names} for r in rows]
+    return rows
+class ClassIn(BaseModel):
+    name:str=Field(min_length=1,max_length=100)
+@app.post('/api/v1/classes',status_code=201)
+def add_class(data:ClassIn,request:Request,db:Session=Depends(get_db)):
+    """Add a detection class: it gets the next class id. A name that exists already is refused."""
+    name=fixed_classes.clean(data.name)
+    if not name:raise HTTPException(422,'Class name is empty')
+    if any(n.lower()==name.lower() for n in class_catalog(db)):raise HTTPException(409,f'Class {name!r} already exists')
+    user=getattr(request.state,'auth_user',None)
+    cid,_=fixed_classes.add(db,name,user.email if user else None)
+    return {'id':cid,'name':name}
 @app.get('/api/v1/inspections/{inspection_id}/reviews')
 def reviews(inspection_id:int,db:Session=Depends(get_db)):
     return [to_dict(x) for x in db.scalars(select(ImageReview).where(ImageReview.inspection_id==inspection_id).order_by(ImageReview.media_id,ImageReview.frame_index)).all()]
@@ -906,7 +931,7 @@ def approve_annotations(media_id:int,data:ReviewIn,db:Session=Depends(get_db)):
     if len(set(ids))!=len(ids):raise HTTPException(422,'A detection can only be kept once')
     dets={d.id:d for d in db.scalars(select(Detection).where(Detection.id.in_(ids),Detection.media_id==media_id,Detection.frame_index==data.frame_index)).all()}
     if len(dets)!=len(ids):raise HTTPException(422,'Unknown detection for this image')
-    W,H=data.image_width,data.image_height;names=class_catalog(db)
+    W,H=data.image_width,data.image_height;names=class_catalog(db);new_classes=[]
     r=db.scalar(select(ImageReview).where(ImageReview.media_id==media_id,ImageReview.frame_index==data.frame_index))
     if not r:r=ImageReview(inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index);db.add(r)
     r.status='approved';r.workflow=data.workflow;r.job_id=data.job_id;r.box_count=len(data.boxes);r.notes=data.notes;r.reviewed_at=now();db.flush()
@@ -914,8 +939,9 @@ def approve_annotations(media_id:int,data:ReviewIn,db:Session=Depends(get_db)):
     for b in data.boxes:
         x1,x2=sorted(min(max(v,0),W) for v in (b.x1,b.x2));y1,y2=sorted(min(max(v,0),H) for v in (b.y1,b.y2))
         if x2-x1<1 or y2-y1<1:db.rollback();raise HTTPException(422,f'Box for {b.class_name} is smaller than 1 px')
-        name=b.class_name.strip()
-        if name not in names:names[name]=max(names.values(),default=-1)+1
+        name=fixed_classes.clean(b.class_name)
+        if not name:db.rollback();raise HTTPException(422,'A box has no class name')
+        if name not in names:new_classes.append(name);names[name]=max(names.values(),default=-1)+1  # registered below, after the review is saved
         d=dets.get(b.detection_id)
         same=d is not None and d.class_name==name and all(abs(getattr(d,k)-v)<0.5 for k,v in zip(('x1','y1','x2','y2'),(x1,y1,x2,y2)))
         if d:d.review_status='accepted' if same else 'corrected'
@@ -923,7 +949,15 @@ def approve_annotations(media_id:int,data:ReviewIn,db:Session=Depends(get_db)):
         db.add(Annotation(review_id=r.id,inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index,detection_id=b.detection_id,source='manual' if d is None else 'model' if same else 'model_edited',class_id=names[name],class_name=name,confidence=d.confidence if d else None,x1=x1,y1=y1,x2=x2,y2=y2,image_width=W,image_height=H,**v))
     if data.job_id is not None:
         db.execute(update(Detection).where(Detection.job_id==data.job_id,Detection.media_id==media_id,Detection.frame_index==data.frame_index,Detection.id.not_in(ids)).values(review_status='rejected'))
-    db.commit();return media_annotations(media_id,data.frame_index,db)
+    db.commit()
+    for name in new_classes:  # new class names get a permanent id (the boxes above already use the next ids in order)
+        cid,_=fixed_classes.add(db,name,'QC review',names[name])
+        if cid!=names[name]:db.execute(update(Annotation).where(Annotation.review_id==r.id,Annotation.class_name==name).values(class_id=cid));db.commit();names[name]=cid
+    if m.content_type.startswith('image/') and data.frame_index==0:  # YOLO training label beside the image (video frames are their own image rows)
+        anns=db.scalars(select(Annotation).where(Annotation.review_id==r.id).order_by(Annotation.id)).all()
+        try:yolo_labels.write_label(ROOT/m.storage_key,anns,W,H,names)
+        except OSError as e:print(f'YOLO label for media {media_id} not written: {e}')  # the approval itself is saved
+    return media_annotations(media_id,data.frame_index,db)
 def _annotate():
     try:
         from . import annotate
@@ -1699,6 +1733,178 @@ def assets_csv(db:Session=Depends(get_db)):
     writer.writerow(['asset_id','site_id','category','condition','identity_status','localization_status','x','y','z','description'])
     for a in db.scalars(select(Asset)).all():writer.writerow([a.code,a.site_id,a.category,a.condition,a.identity_status,a.localization_status,a.x,a.y,a.z,a.description])
     return StreamingResponse(iter([output.getvalue()]),media_type='text/csv',headers={'Content-Disposition':'attachment; filename="aeromind-assets.csv"'})
+
+# ---------- YOLO fine-tuning on QC-approved images (app/training.py) ----------
+TRAIN_ACTIVE=('queued','running','cancelling')
+def training_info():
+    """Training capabilities of whoever trains: this process, or the remote GPU worker."""
+    if gpu.REMOTE:return gpu.info('training',{'status':'worker_offline','sources':[],'gpu':None})
+    return training.info()
+def approved_images(db,inspection_ids=None,tower_type=None):
+    """[(review, media, inspection)] of every QC-approved image (video frames included), optionally limited."""
+    q=select(ImageReview,Media,Inspection).join(Media,Media.id==ImageReview.media_id).join(Inspection,Inspection.id==Media.inspection_id).where(
+        ImageReview.status=='approved',ImageReview.frame_index==0,Media.content_type.like('image/%'))
+    if inspection_ids:q=q.where(Media.inspection_id.in_(inspection_ids))
+    rows=db.execute(q.order_by(Media.id)).all()
+    return [r for r in rows if not tower_type or inspection_tower(db,r[2])==tower_type]
+def class_list(db):
+    by_id={i:n for n,i in class_catalog(db).items()}
+    return [by_id.get(i,f'class_{i}') for i in range(max(by_id)+1)] if by_id else []
+@app.get('/api/v1/training/options')
+def training_options(db:Session=Depends(get_db)):
+    """Everything the training page needs: the settings (with defaults and limits), source models, the machine."""
+    insp={}
+    for r,m,i in approved_images(db):
+        x=insp.setdefault(i.id,{'id':i.id,'label':i.label,'site_id':i.site_id,'tower_type':inspection_tower(db,i),'images':0});x['images']+=1
+    sites={s.id:s for s in db.scalars(select(Site)).all()}
+    for x in insp.values():s=sites.get(x['site_id']);x['site_code']=s.code if s else None
+    return {'params':training.PARAMS,'defaults':training.defaults(),'machine':training_info(),'tower_types':list(detector.TOWER_TYPES),
+            'class_names':fixed_classes.names(db),'class_mismatch':fixed_classes.mismatches(fixed_classes.names(db),model_classes()),
+            'inspections':sorted(insp.values(),key=lambda x:-x['id']),'remote':gpu.REMOTE}
+def _ids(value:str|None):
+    try:return [int(v) for v in (value or '').split(',') if v.strip()]
+    except ValueError:raise HTTPException(422,'inspection_ids must be numbers')
+@app.get('/api/v1/training/dataset')
+def training_dataset(request:Request,inspection_ids:str|None=None,tower_type:str|None=None,db:Session=Depends(get_db)):
+    """What a run with this selection would train on: images, boxes per class, and the train / validation split with
+    rare-class balancing as the run will make it (dataset settings as query parameters: val_fraction, split_seed,
+    split_method, balance, balance_threshold, max_repeat, include_negatives)."""
+    keys=training.DATASET_KEYS
+    try:params=training.clean_params({k:v for k,v in request.query_params.items() if k in keys})
+    except ValueError as e:raise HTTPException(422,str(e))
+    rows=approved_images(db,_ids(inspection_ids),tower_type or None);names=class_list(db)
+    review_ids=[r.id for r,_,_ in rows];per={}
+    if review_ids:
+        for rid,cid,n in db.execute(select(Annotation.review_id,Annotation.class_id,func.count()).where(Annotation.review_id.in_(review_ids)).group_by(Annotation.review_id,Annotation.class_id)).all():
+            per.setdefault(rid,{})[cid]=n
+    items=[{'id':m.id,'classes':per.get(r.id,{})} for r,m,_ in rows]
+    negatives=sum(1 for x in items if not x['classes'])
+    if not params['include_negatives']:items=[x for x in items if x['classes']]
+    _,_,report=training.plan(items,params,names)
+    return {'images':len(items),'negatives':negatives,'boxes':sum(sum(x['classes'].values()) for x in items),
+            'classes':[{'id':c['id'],'name':c['name'],'boxes':c['train_boxes']+c['val_boxes']} for c in report['classes']],'split':report}
+class TrainingIn(BaseModel):
+    name:str|None=Field(None,max_length=60)
+    source_model:str=Field(min_length=1,max_length=500)
+    tower_type:str|None=Field(None,pattern='^(lattice|monopole)$')
+    inspection_ids:list[int]=Field(default_factory=list,max_length=5000)
+    params:dict=Field(default_factory=dict)
+@app.post('/api/v1/training/runs',status_code=202)
+def start_training(data:TrainingIn,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
+    """Fine-tune data.source_model on the approved images of the chosen inspections (all when none are chosen)."""
+    try:params=training.clean_params(data.params)
+    except ValueError as e:raise HTTPException(422,str(e))
+    machine=training_info()
+    if machine.get('status')=='worker_offline':raise HTTPException(503,'The GPU worker is offline: start backend/run-worker.ps1 on the GPU machine')
+    if machine.get('status')!='ready':raise HTTPException(503,f"Training is not available on the training machine: {machine.get('status')} (pip install -r requirements-ml.txt)")
+    if db.scalar(select(func.count()).select_from(TrainingRun).where(TrainingRun.status.in_(TRAIN_ACTIVE))):raise HTTPException(409,'A training run is already in progress: wait for it or stop it first')
+    rows=approved_images(db,data.inspection_ids or None,data.tower_type)
+    if not params['include_negatives']:
+        with_boxes=set(db.scalars(select(Annotation.review_id).where(Annotation.review_id.in_([r.id for r,_,_ in rows])).distinct()).all()) if rows else set()
+        rows=[x for x in rows if x[0].id in with_boxes]
+    if len(rows)<2:raise HTTPException(409,f'Training needs at least 2 QC-approved images; this selection has {len(rows)}. Approve images in QC Review first.')
+    name=training.safe_name(data.name or '') or f"{data.tower_type or 'tower'}-finetune-{now():%Y%m%d-%H%M%S}"
+    if db.scalar(select(TrainingRun.id).where(TrainingRun.name==name)):raise HTTPException(409,f'A training run named {name} already exists')
+    user=getattr(request.state,'auth_user',None)
+    run=TrainingRun(name=name,tower_type=data.tower_type,source_model=data.source_model,inspection_ids=sorted({i.id for _,_,i in rows}),params=params,
+                    class_names=class_list(db),epochs=params['epochs'],detail=f'Queued: {len(rows)} approved images from {data.source_model}',created_by=user.email if user else None)
+    db.add(run);db.commit();db.refresh(run);gpu.start(background,'train_model',run_id=run.id);return to_dict(run)
+def _train_prepare(db,run_id):
+    run=db.get(TrainingRun,run_id)
+    if run.status not in ('queued','running'):raise HTTPException(409,'Training run was cancelled')
+    rows=approved_images(db,run.inspection_ids or None,run.tower_type)
+    if not run.params.get('include_negatives',True):
+        with_boxes=set(db.scalars(select(Annotation.review_id).where(Annotation.review_id.in_([r.id for r,_,_ in rows])).distinct()).all()) if rows else set()
+        rows=[x for x in rows if x[0].id in with_boxes]
+    names=class_list(db);run.class_names=names;items=[]
+    for r,m,_ in rows:
+        img=ROOT/m.storage_key;label=yolo_labels.label_path(img)
+        if not label.is_file() and not storage.head(label):  # approved before labels were written: write it now from the database
+            anns=db.scalars(select(Annotation).where(Annotation.review_id==r.id)).all()
+            W,H=(anns[0].image_width,anns[0].image_height) if anns else (1,1)
+            yolo_labels.write_label(img,anns,W,H,class_catalog(db))
+        items.append({'media_id':m.id,'image_key':m.storage_key,'label_key':label.relative_to(ROOT).as_posix()})
+    run.status='running';run.stage='dataset';run.started_at=now();run.detail=f'Building the dataset from {len(items)} images';db.commit()
+    return {'run_id':run.id,'name':run.name,'source':run.source_model,'params':run.params,'names':names,'items':items}
+def _train_progress(db,stage,pct,detail,run_id,**_):
+    run=db.get(TrainingRun,run_id)
+    if run is None:return False
+    try:d=json.loads(detail) if detail else {}
+    except ValueError:d={'message':detail}
+    if run.status=='running':run.stage=stage;run.progress=max(0,min(99,int(pct)))
+    if d.get('epochs'):run.epoch,run.epochs=d.get('epoch',run.epoch),d['epochs']
+    if d.get('row'):
+        row=d['row'];run.history=[h for h in (run.history or []) if h.get('epoch')!=row.get('epoch')]+[row]
+        run.detail=f"Epoch {row['epoch']}/{run.epochs} · mAP50 {row.get('mAP50') or 0:.3f} · mAP50-95 {row.get('mAP50_95') or 0:.3f}"
+    elif d.get('message'):run.detail=d['message'][:500]
+    db.commit();return run.status not in ('cancelling','cancelled')
+def _train_apply(db,result,run_id):
+    run=db.get(TrainingRun,run_id);cancelled=run.status in ('cancelling','cancelled') or result.get('stopped')
+    run.status='cancelled' if cancelled else 'completed';run.stage='done';run.progress=100;run.finished_at=now()
+    run.dataset=result.get('dataset');run.history=result.get('history') or run.history;run.metrics=result.get('metrics');run.best_epoch=result.get('best_epoch')
+    run.best_path=result.get('best');run.last_path=result.get('last');run.files=result.get('files') or []
+    m=run.metrics or {};ds=run.dataset or {}
+    run.detail=(f"{'Stopped' if cancelled else 'Finished'} after {len(run.history or [])} epoch(s) in {round((result.get('seconds') or 0)/60,1)} min · "
+                f"best epoch {run.best_epoch} · mAP50 {m.get('mAP50') or 0:.3f} · mAP50-95 {m.get('mAP50_95') or 0:.3f} · {ds.get('train',0)} train / {ds.get('val',0)} val images"
+                +(f" · {len(ds.get('skipped') or [])} skipped" if ds.get('skipped') else ''))
+    db.commit();return to_dict(run)
+def _train_fail(db,error,run_id):
+    db.rollback();run=db.get(TrainingRun,run_id)
+    if run is None:return
+    if run.status=='cancelled':return
+    run.status='failed';run.finished_at=now();run.detail=f"Training failed: {error['detail']}"[:2000];db.commit()
+gpu.register('train_model',prepare=_train_prepare,apply=_train_apply,fail=_train_fail,progress=_train_progress)
+gpu.register('activate_trained_model',prepare=lambda db,run_id,tower_type:{'weights':db.get(TrainingRun,run_id).best_path,'tower_type':tower_type},
+             apply=lambda db,result,**_:result,lane='quick')
+@app.get('/api/v1/training/runs')
+def training_runs(db:Session=Depends(get_db)):
+    return [to_dict(r) for r in db.scalars(select(TrainingRun).order_by(TrainingRun.id.desc())).all()]
+def _run(db,run_id):
+    run=db.get(TrainingRun,run_id)
+    if not run:raise HTTPException(404,'Training run not found')
+    return run
+@app.get('/api/v1/training/runs/{run_id}')
+def training_run(run_id:int,db:Session=Depends(get_db)):return to_dict(_run(db,run_id))
+@app.post('/api/v1/training/runs/{run_id}/cancel')
+def cancel_training(run_id:int,db:Session=Depends(get_db)):
+    """Stop a run: a queued one never starts; a running one stops after the current epoch and keeps its weights so far.
+    Asking again while it is stopping marks it stopped (e.g. the server restarted and the run is gone)."""
+    run=_run(db,run_id)
+    if run.status=='queued' or run.status=='cancelling':run.status='cancelled';run.finished_at=now();run.detail='Cancelled'+(' (forced)' if run.stage!='queued' else ' before it started')
+    elif run.status=='running':run.status='cancelling';run.detail='Stopping after the current epoch…'
+    else:raise HTTPException(409,f'Training run is {run.status}')
+    db.commit();return to_dict(run)
+class ActivateIn(BaseModel):
+    tower_type:str=Field(pattern='^(lattice|monopole)$')
+@app.post('/api/v1/training/runs/{run_id}/activate')
+def activate_training(run_id:int,data:ActivateIn,db:Session=Depends(get_db)):
+    """Use the run's best.pt as the detection model for lattice or monopole towers (the old model is backed up)."""
+    run=_run(db,run_id)
+    if run.status not in ('completed','cancelled') or not run.best_path:raise HTTPException(409,'This run has no saved best.pt to use')
+    res=gpu.call('activate_trained_model',run_id=run.id,tower_type=data.tower_type)
+    run=db.get(TrainingRun,run_id);db.refresh(run)
+    run.activated_as=[*[a for a in (run.activated_as or [])],{'tower_type':data.tower_type,'at':now().isoformat(),'path':res.get('path'),'backup':res.get('backup')}]
+    db.commit();return {'run':to_dict(run),**res}
+TRAIN_FILES={'.pt':'application/octet-stream','.csv':'text/csv','.png':'image/png','.jpg':'image/jpeg','.yaml':'text/yaml'}
+@app.get('/api/v1/training/runs/{run_id}/files/{name:path}')
+def training_file(run_id:int,name:str,db:Session=Depends(get_db)):
+    """A file of a run: weights/best.pt, weights/last.pt, results.csv, results.png, confusion_matrix.png ..."""
+    run=_run(db,run_id);rel=f'runs/{run.name}/{name}'
+    if rel not in (run.files or []):raise HTTPException(404,'No such file in this run')
+    try:path=storage.fetch(training.TRAIN_DIR/rel)
+    except Exception:path=training.TRAIN_DIR/rel
+    if not path.is_file():raise HTTPException(404,'The file is on the training machine only (configure the shared bucket to download it here)')
+    ext=path.suffix.lower();fname=f'{run.name}_{path.name}' if ext=='.pt' else path.name
+    return FileResponse(path,media_type=TRAIN_FILES.get(ext,'application/octet-stream'),filename=fname if ext in ('.pt','.csv','.yaml') else None)
+@app.delete('/api/v1/training/runs/{run_id}',status_code=204)
+def delete_training(run_id:int,files:bool=False,db:Session=Depends(get_db)):
+    """Remove a finished run from the list; files=true also deletes its folder (weights, dataset copy, plots)."""
+    run=_run(db,run_id)
+    if run.status in TRAIN_ACTIVE:raise HTTPException(409,'Stop the run first')
+    if files and not gpu.REMOTE:
+        shutil.rmtree(training.TRAIN_DIR/'runs'/run.name,ignore_errors=True)
+        for rel in run.files or []:storage.delete(training.TRAIN_DIR/rel)
+    db.delete(run);db.commit();return Response(status_code=204)
 
 # ---------- the built web app (production: one service serves the API and the frontend) ----------
 DIST=Path(os.getenv('FRONTEND_DIST',str(Path(__file__).resolve().parent.parent.parent/'frontend'/'dist'))).resolve()

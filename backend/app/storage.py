@@ -305,6 +305,7 @@ def trim_cache(max_bytes: int | None = None) -> int:
         for p in root.rglob('*'):
             try:
                 if not p.is_file() or p.name.endswith('.part') or p.name == IN_USE or any(b == p.parent or b in p.parents for b in busy): continue
+                if p.suffix == '.txt' and 'sites' in p.relative_to(root).parts: continue  # YOLO label files / classes.txt (tiny) stay beside their images
                 st = p.stat(); files.append((max(st.st_mtime, st.st_atime), st.st_size, p))
             except OSError: continue
     total = sum(f[1] for f in files); freed = 0

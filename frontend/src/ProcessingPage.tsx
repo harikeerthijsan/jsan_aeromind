@@ -1,6 +1,6 @@
 import {useState} from 'react';
 import {AlertTriangle,ArrowRight,Box,CheckCircle2,Clock3,Cpu,RefreshCw,Search,X} from 'lucide-react';
-import {Inspection,Job,Site,request} from './api';
+import {Inspection,Job,Site,request} from './api';import {toast} from './toast';
 import './processing.css';
 
 type Filter='all'|'active'|'completed'|'failed';
@@ -10,7 +10,7 @@ const jobName=(job:Job)=>job.kind==='reconstruction'?'3D reconstruction':job.kin
 export default function ProcessingPage({jobs,inspections,sites,onRefresh,go,selectSite}:Props){
  const [query,setQuery]=useState(''),[filter,setFilter]=useState<Filter>('all'),[cancelling,setCancelling]=useState<number|null>(null),[error,setError]=useState('');
  async function cancel(job:Job){if(!confirm(`Cancel JOB-${String(job.id).padStart(4,'0')} (${jobName(job)})? It has not started yet.`))return;setCancelling(job.id);setError('');
-  try{await request(`/api/v1/jobs/${job.id}/cancel`,{method:'POST'});onRefresh()}catch(e){setError(String((e as Error).message||e))}finally{setCancelling(null)}}
+  try{await request(`/api/v1/jobs/${job.id}/cancel`,{method:'POST'});toast.success(`JOB-${String(job.id).padStart(4,'0')} cancelled`);onRefresh()}catch(e){setError(String((e as Error).message||e));toast.error('Could not cancel the job',e)}finally{setCancelling(null)}}
  const inspectionOf=(job:Job)=>inspections.find(inspection=>inspection.id===job.inspection_id);
  const siteOf=(job:Job)=>{const inspection=inspectionOf(job);return sites.find(site=>site.id===inspection?.site_id)};
  const active=jobs.filter(job=>['queued','running','awaiting_worker'].includes(job.status)).length,completed=jobs.filter(job=>job.status==='completed').length,failed=jobs.filter(job=>job.status==='failed').length;

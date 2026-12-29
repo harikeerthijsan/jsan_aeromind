@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {AlertTriangle,ChevronDown,Download,RadioTower,Wand2,X} from 'lucide-react';
-import {cadSources,downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,StructureParams,ModelStructures,PhotoType,CadSource,TowerType} from './api';
+import {cadSources,downloadStructureChanges,modelStructures,refitStructures,updateStructure,Site,StructureChange,StructureView,StructureParams,ModelStructures,PhotoType,CadSource,TowerType} from './api';import {toast} from './toast';
 import type {Model3D} from './Reconstruction';
 import {CAD_COLOURS} from './StructureLayer';
 
@@ -17,7 +17,7 @@ export function useStructures(model:Model3D|undefined){
    .catch(e=>live&&setError(String((e as Error).message||e)));
   load();return()=>{live=false;clearTimeout(timer)}},[model?.id,kick]);
  async function generate(modelId:number,towerType?:TowerType){setError('');
-  try{await refitStructures(modelId,towerType);if(modelId===model?.id)setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1)}catch(e){setError(String((e as Error).message||e))}}
+  try{await refitStructures(modelId,towerType);if(modelId===model?.id)setData(d=>d&&{...d,state:{state:'queued',at:new Date().toISOString()}});setKick(k=>k+1);toast.success('CAD generation started')}catch(e){setError(String((e as Error).message||e));toast.error('CAD generation could not start',e)}}
  return {lidar,data,error,generate,reload:()=>setKick(k=>k+1)};
 }
 export type StructuresState=ReturnType<typeof useStructures>;
@@ -109,7 +109,7 @@ export function StructureInspector({view,readOnly,onClose,onRenamed}:{view:Struc
  const {structure:s,fit,previous}=view,p=fit.params;
  const [label,setLabel]=useState(s.label),[saving,setSaving]=useState(false),[error,setError]=useState('');
  useEffect(()=>{setLabel(s.label);setError('')},[s.id,s.label]);
- async function rename(){if(!label.trim()||label.trim()===s.label)return;setSaving(true);setError('');try{await updateStructure(s.id,{label:label.trim()});onRenamed()}catch(e){setError(String((e as Error).message||e))}finally{setSaving(false)}}
+ async function rename(){if(!label.trim()||label.trim()===s.label)return;setSaving(true);setError('');try{await updateStructure(s.id,{label:label.trim()});toast.success('Structure renamed',label.trim());onRenamed()}catch(e){setError(String((e as Error).message||e));toast.error('Could not rename the structure',e)}finally{setSaving(false)}}
  const lean=p.lean,changes=view.changes;
  return <>
   <div className="panel-head"><h2>Structure</h2><span className={'badge '+statusBadge(fit.status)}>{statusLabel(fit.status)}</span><button className="structure-close" onClick={onClose} title="Back to the model"><X size={15}/></button></div>

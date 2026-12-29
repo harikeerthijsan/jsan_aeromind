@@ -45,7 +45,11 @@ def capabilities():
             from fastapi.encoders import jsonable_encoder
             v = jsonable_encoder(vendor.info())
         except Exception as e: v = {'error': str(e)[:200]}
-        _caps.update(value={'detector': d, 'vendor': v, 'reconstruction': reconstruct.info(), 'gpu': _gpu_name(),
+        try:
+            from . import training
+            tr = training.info()
+        except Exception as e: tr = {'status': 'error', 'error': str(e)[:200]}
+        _caps.update(value={'training': tr, 'detector': d, 'vendor': v, 'reconstruction': reconstruct.info(), 'gpu': _gpu_name(),
                             'host': platform.node(), 'python': sys.version.split()[0], 'storage': 'bucket' if storage.enabled() else 'local'}, at=time.time())
     return _caps['value']
 
@@ -68,7 +72,9 @@ def lane_loop(lane, http=None):
         def progress(stage, pct, detail):  # at most every 2 s (each report is a round trip to the server), always on a new stage
             if stage == last['stage'] and time.time() - last['t'] < 2: return
             last.update(t=time.time(), stage=stage)
-            try: http.post(f'/api/v1/worker/tasks/{tid}/progress', json={'stage': stage, 'pct': int(pct), 'detail': detail})
+            try:
+                r = http.post(f'/api/v1/worker/tasks/{tid}/progress', json={'stage': stage, 'pct': int(pct), 'detail': detail})
+                if r.status_code == 200 and r.json().get('continue') is False: return False  # cancelled on the server
             except Exception: pass  # progress is best effort
         try:
             if kind not in COMPUTE: raise HTTPException(400, f'Unknown task {kind}')

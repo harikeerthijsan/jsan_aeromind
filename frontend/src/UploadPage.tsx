@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,ArrowRight,Box,CheckCircle2,Cpu,FileBox,Film,Image as ImageIcon,Plus,UploadCloud,X} from 'lucide-react';
-import {Inspection,Media,Site,json,request,uploadChunked,uploadFile} from './api';
+import {Inspection,Media,Site,json,request,uploadChunked,uploadFile} from './api';import {toast} from './toast';
 import PointCloudPanel,{PointCloudFile,buildFromPointCloud,mb} from './PointCloudPanel';
 import UploadedFiles from './UploadedFiles';
 import './upload.css';
@@ -35,11 +35,11 @@ export default function UploadPage({site,inspections,go,onChanged}:{site?:Site;i
  const [types,setTypes]=useState<Record<number,string>>({});
  const towerType:'lattice'|'monopole'=((inspection&&(types[inspection.id]||inspection.tower_type))||(site?.tower_type?.toLowerCase().startsWith('monopole')?'monopole':'lattice'))==='monopole'?'monopole':'lattice';
  async function setTower(t:'lattice'|'monopole'){if(!inspection||t===towerType)return;setBusy('tower');
-  try{await request(`/api/v1/inspections/${inspection.id}/tower-type`,json('PATCH',{tower_type:t}));setTypes(m=>({...m,[inspection.id]:t}));onChanged()}
-  catch(e){setMsg({kind:'error',text:String((e as Error).message||e)})}finally{setBusy('')}}
+  try{await request(`/api/v1/inspections/${inspection.id}/tower-type`,json('PATCH',{tower_type:t}));setTypes(m=>({...m,[inspection.id]:t}));toast.success(`Tower type set to ${t}`,`Detection uses the ${t} model`);onChanged()}
+  catch(e){setMsg({kind:'error',text:String((e as Error).message||e)});toast.error('Could not change the tower type',e)}finally{setBusy('')}}
  async function createInspection(){if(!site||!newLabel||newLabel.trim().length<2)return;setBusy('inspection');
-  try{const x=await request<Inspection>('/api/v1/inspections',json('POST',{site_id:site.id,label:newLabel.trim()}));setNewLabel(null);await onChanged();setInspectionId(x.id)}
-  catch(e){setMsg({kind:'error',text:String((e as Error).message||e)})}finally{setBusy('')}}
+  try{const x=await request<Inspection>('/api/v1/inspections',json('POST',{site_id:site.id,label:newLabel.trim()}));setNewLabel(null);toast.success('Inspection created',x.label);await onChanged();setInspectionId(x.id)}
+  catch(e){setMsg({kind:'error',text:String((e as Error).message||e)});toast.error('Could not create the inspection',e)}finally{setBusy('')}}
 
  async function upload(list:FileList|File[]){
   if(!inspection){setMsg({kind:'warn',text:'Create an inspection for this tower first.'});return}
@@ -62,23 +62,24 @@ export default function UploadPage({site,inspections,go,onChanged}:{site?:Site;i
    const skipped=bad.length?` ${bad.length} file(s) skipped (unsupported or over 500 MB).`:'';
    if(auto){
     try{await request(`/api/v1/inspections/${inspection.id}/process?${done.map(i=>'media_ids='+i).join('&')}`,{method:'POST'});
-     setMsg({kind:'ok',text:`${done.length} file(s) uploaded. Detection started for them.${skipped}`,action:{label:'Follow processing',page:'processing'}})}
-    catch(e){setMsg({kind:'warn',text:`${done.length} file(s) uploaded, but detection could not start: ${(e as Error).message}${skipped}`})}}
-   else setMsg({kind:'ok',text:`${done.length} file(s) uploaded.${skipped} Run detection in step 3 when you are ready.`});
+     setMsg({kind:'ok',text:`${done.length} file(s) uploaded. Detection started for them.${skipped}`,action:{label:'Follow processing',page:'processing'}});toast.success(`${done.length} file(s) uploaded`,'Detection started for them.')}
+    catch(e){setMsg({kind:'warn',text:`${done.length} file(s) uploaded, but detection could not start: ${(e as Error).message}${skipped}`});toast.warn(`${done.length} file(s) uploaded`,`Detection could not start: ${(e as Error).message}`)}}
+   else{setMsg({kind:'ok',text:`${done.length} file(s) uploaded.${skipped} Run detection in step 3 when you are ready.`});toast.success(`${done.length} file(s) uploaded`)}
+   if(bad.length)toast.warn(`${bad.length} file(s) skipped`,'Unsupported type or over 500 MB.');
    onChanged()}
   catch(e){
    if((e as Error).name==='AbortError'){  // cancelled: remove the files of this batch that were already stored
     setBusy('cancelling');const left=await Promise.all(done.map(id=>request(`/api/v1/media/${id}`,{method:'DELETE'}).then(()=>0,()=>1)));
-    const kept=left.reduce((a,b)=>a+b,0);setMsg({kind:'warn',text:`Upload cancelled.${done.length?` ${done.length-kept} uploaded file(s) removed.`:''}${kept?` ${kept} could not be removed.`:''}`})}
-   else setMsg({kind:'error',text:`Upload stopped: ${(e as Error).message}. Files uploaded before the error were kept.`})}
+    const kept=left.reduce((a,b)=>a+b,0);toast.info('Upload cancelled');setMsg({kind:'warn',text:`Upload cancelled.${done.length?` ${done.length-kept} uploaded file(s) removed.`:''}${kept?` ${kept} could not be removed.`:''}`})}
+   else{setMsg({kind:'error',text:`Upload stopped: ${(e as Error).message}. Files uploaded before the error were kept.`});toast.error('Upload failed',e)}}
   finally{abort.current=null;setBatch(null);setBusy('');loadMedia()}}
 
  async function runDetection(){if(!inspection)return;setBusy('detect');
-  try{await request(`/api/v1/inspections/${inspection.id}/process?only_new=true`,{method:'POST'});setMsg({kind:'ok',text:'Detection started for the files that have not been processed yet.',action:{label:'Follow processing',page:'processing'}});onChanged()}
-  catch(e){setMsg({kind:'warn',text:String((e as Error).message||e)})}finally{setBusy('')}}
+  try{await request(`/api/v1/inspections/${inspection.id}/process?only_new=true`,{method:'POST'});setMsg({kind:'ok',text:'Detection started for the files that have not been processed yet.',action:{label:'Follow processing',page:'processing'}});toast.success('Detection started');onChanged()}
+  catch(e){setMsg({kind:'warn',text:String((e as Error).message||e)});toast.error('Detection could not start',e)}finally{setBusy('')}}
  async function buildCloud(){if(!inspection)return;setBusy('cloud');
-  try{await buildFromPointCloud(inspection.id);setMsg({kind:'ok',text:'3D model build from the point cloud started.',action:{label:'Open 3D Reconstruction',page:'reconstruction'}});onChanged()}
-  catch(e){setMsg({kind:'warn',text:String((e as Error).message||e)})}finally{setBusy('')}}
+  try{await buildFromPointCloud(inspection.id);setMsg({kind:'ok',text:'3D model build from the point cloud started.',action:{label:'Open 3D Reconstruction',page:'reconstruction'}});toast.success('3D model build started');onChanged()}
+  catch(e){setMsg({kind:'warn',text:String((e as Error).message||e)});toast.error('3D model build could not start',e)}finally{setBusy('')}}
 
  const uploading=!!batch,pct=batch&&batch.bytes?Math.round(batch.sent/batch.bytes*100):0;
  return <div className="up-grid">

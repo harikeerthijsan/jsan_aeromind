@@ -1,6 +1,6 @@
 import {useMemo,useState} from 'react';
 import {AlertTriangle,CheckCircle2,ChevronDown,ChevronRight,Film,Image as ImageIcon,Search,Trash2} from 'lucide-react';
-import {Media,json,request} from './api';
+import {Media,json,request} from './api';import {toast} from './toast';
 
 /** The inspection's uploaded photos and videos, to delete files that were uploaded by mistake: from storage and the
  * database, together with their detections and reviews (that part needs the manager role; the server checks). */
@@ -26,8 +26,8 @@ export default function UploadedFiles({inspectionId,media,onChanged,disabled}:{i
    setMsg({ok:true,text:`Deleted ${r.deleted} file${r.deleted===1?'':'s'}`+(r.frames?` (and ${r.frames} video frames)`:'')
     +(r.detections||r.reviews||r.approved_boxes?` with ${r.detections} detections, ${r.reviews} reviews and ${r.approved_boxes} approved boxes`:'')+'.'
     +(r.models_affected?` ${r.models_affected} 3D model${r.models_affected===1?' was':'s were'} built with them: rebuild before placing 3D boxes.`:'')});
-   setSel(new Set());onChanged()}
-  catch(e){setMsg({ok:false,text:String((e as Error).message||e)})}finally{setBusy(false)}}
+   toast.success(`Deleted ${r.deleted} file${r.deleted===1?'':'s'}`);setSel(new Set());onChanged()}
+  catch(e){setMsg({ok:false,text:String((e as Error).message||e)});toast.error('Could not delete the files',e)}finally{setBusy(false)}}
  if(!top.length&&!msg)return null;  // keep the result in view after deleting everything
  return <div className="up-files">
   <button type="button" className="up-files-head" onClick={()=>setOpen(o=>!o)}>{open?<ChevronDown size={15}/>:<ChevronRight size={15}/>}

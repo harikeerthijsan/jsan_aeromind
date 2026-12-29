@@ -1,6 +1,6 @@
 import React,{useEffect,useMemo,useRef,useState} from 'react';
 import {MousePointer2,Square,ZoomIn,ZoomOut,Maximize,Minimize,Undo2,Redo2,Trash2,Tag,ChevronLeft,ChevronRight,CheckCircle2,RotateCcw,ScanEye,Eraser,Plus,Download,Sparkles} from 'lucide-react';
-import {API,getAuthToken,request,json,Media,Detection,ClassInfo,Review,Annotation,MediaAnnotations,VendorInfo,VendorSuggestion,VendorRef,VendorCandidate,ConditionDefect,ConditionResult} from './api';
+import {API,getAuthToken,request,json,Media,Detection,ClassInfo,Review,Annotation,MediaAnnotations,VendorInfo,VendorSuggestion,VendorRef,VendorCandidate,ConditionDefect,ConditionResult} from './api';import {toast} from './toast';
 const palette=['#e6194b','#3cb44b','#ffe119','#4363d8','#f58231','#911eb4','#42d4f4','#f032e6','#bfef45','#fabed4','#469990','#dcbeff','#9a6324','#fffac8','#800000','#aaffc3'];
 export const colorOf=(id:number)=>palette[(id%palette.length+palette.length)%palette.length];export const isVideo=(m:Media)=>m.content_type.startsWith('video/');
 export type Workflow='ai_detection'|'manual_qc';
@@ -149,8 +149,8 @@ export default function AnnotationEditor({media,workflow,detections,jobId,classe
 
  async function approve(andNext:boolean){if(!space)return;setSaving(true);setError('');
   try{const r=await request<MediaAnnotations>(`/api/v1/media/${media.id}/annotations`,json('PUT',{workflow,job_id:jobRef.current,frame_index:0,image_width:Math.round(space.w),image_height:Math.round(space.h),notes,boxes:shown.map(({key,class_id,source,confidence,...b})=>b)}));
-   const init=r.annotations.map(fromAnn);setLoaded(r);setHist({past:[],present:init,future:[]});setBaseline(init);setSelected(null);onSaved(r.review!);onDirty(false);if(andNext)nav?.next?.()}
-  catch(e){setError(String(e))}finally{setSaving(false)}}
+   const init=r.annotations.map(fromAnn);setLoaded(r);setHist({past:[],present:init,future:[]});setBaseline(init);setSelected(null);onSaved(r.review!);onDirty(false);toast.success('Image approved',`${r.annotations.length} box${r.annotations.length===1?'':'es'} saved · YOLO label written`);if(andNext)nav?.next?.()}
+  catch(e){setError(String(e));toast.error('Approval failed',e)}finally{setSaving(false)}}
 
  // manufacturer tagging and local-VLM suggestions
  // condition assessment (all classes): AI screening + second-model check, reviewer can override
@@ -159,9 +159,9 @@ export default function AnnotationEditor({media,workflow,detections,jobId,classe
  const fromCond=(r:ConditionResult):Partial<Box>=>({condition_grade:r.grade,condition_score:r.health_score,condition_defects:r.defects,condition_source:'ai',condition_confidence:r.confidence,condition_verified:r.verified||null,condition_summary:[r.summary,r.recommended_action&&`Action: ${r.recommended_action}`].filter(Boolean).join(' ')});
  const reviewCond=(b:Box,v:Partial<Box>)=>setCond(b.key,{condition_defects:b.condition_defects||[],condition_score:b.condition_score,...v,condition_source:'reviewer',condition_confidence:null,condition_verified:null});
  const askCond=(b:Box)=>request<ConditionResult>(`/api/v1/media/${media.id}/condition-assessment`,json('POST',{class_name:b.class_name,x1:b.x1,y1:b.y1,x2:b.x2,y2:b.y2,image_width:Math.round(space!.w),image_height:Math.round(space!.h)}));
- async function assessOne(b:Box){setAssessing({done:0,total:1,key:b.key});setError('');try{const r=await askCond(b);if(alive.current)setCond(b.key,fromCond(r))}catch(e){setError(String(e))}finally{if(alive.current)setAssessing(null)}}
+ async function assessOne(b:Box){setAssessing({done:0,total:1,key:b.key});setError('');try{const r=await askCond(b);if(alive.current){setCond(b.key,fromCond(r));toast.success(`Condition: ${r.grade}`,b.class_name)}}catch(e){setError(String(e));toast.error('Condition assessment failed',e)}finally{if(alive.current)setAssessing(null)}}
  async function assessAll(todo:Box[]){if(!todo.length)return;cancelAssess.current=false;setError('');setHist(h=>({past:[...h.past.slice(-99),h.present],present:h.present,future:[]}));
-  for(let i=0;i<todo.length&&!cancelAssess.current&&alive.current;i++){setAssessing({done:i,total:todo.length,key:todo[i].key});try{const r=await askCond(todo[i]);if(alive.current)setCond(todo[i].key,fromCond(r),false,true)}catch(e){setError(String(e));break}}
+  for(let i=0;i<todo.length&&!cancelAssess.current&&alive.current;i++){setAssessing({done:i,total:todo.length,key:todo[i].key});try{const r=await askCond(todo[i]);if(alive.current)setCond(todo[i].key,fromCond(r),false,true)}catch(e){setError(String(e));toast.error('Condition assessment stopped',e);break}}
   if(alive.current)setAssessing(null)}
  const vendorClass=(b:Box)=>!!vendors?.classes.includes(b.class_name),ai=vendors?.ai,aiReady=ai?.status==='ready';
  const [asking,setAsking]=useState<{done:number;total:number;key:string}|null>(null),cancelAsk=useRef(false),alive=useRef(true);
@@ -176,7 +176,7 @@ export default function AnnotationEditor({media,workflow,detections,jobId,classe
   setVendor(key,{manufacturer:name,vendor_source:'reviewer',vendor_confidence:null,vendor_basis:'reviewer_choice',vendor_evidence:`Reviewer chose ${name} from AI candidates: ${list}.`})};
  const fromAI=(s:VendorSuggestion):Partial<Box>=>({manufacturer:s.manufacturer,product_model:s.product_model,vendor_source:'ai',vendor_confidence:s.confidence,vendor_evidence:s.evidence,vendor_basis:s.basis});
  const askVendor=(b:Box)=>request<VendorSuggestion>(`/api/v1/media/${media.id}/vendor-suggestion`,json('POST',{class_name:b.class_name,x1:b.x1,y1:b.y1,x2:b.x2,y2:b.y2,image_width:Math.round(space!.w),image_height:Math.round(space!.h)}));
- async function suggestOne(b:Box){setAsking({done:0,total:1,key:b.key});setError('');try{const s=await askVendor(b);if(alive.current){setVendor(b.key,fromAI(s));keepCands(b.key,s)}}catch(e){setError(String(e))}finally{if(alive.current)setAsking(null)}}
+ async function suggestOne(b:Box){setAsking({done:0,total:1,key:b.key});setError('');try{const s=await askVendor(b);if(alive.current){setVendor(b.key,fromAI(s));keepCands(b.key,s);toast.success(s.manufacturer&&s.manufacturer!=='Unknown'?`Suggested: ${s.manufacturer}`:'No manufacturer identified',b.class_name)}}catch(e){setError(String(e));toast.error('Manufacturer suggestion failed',e)}finally{if(alive.current)setAsking(null)}}
  const groups=[...shown.reduce((m,b)=>m.set(b.class_name,[...(m.get(b.class_name)||[]),b]),new Map<string,Box[]>())].map(([n,bs])=>[n,bs.sort((a,b)=>(b.confidence??2)-(a.confidence??2))] as [string,Box[]]).sort((a,b)=>b[1].length-a[1].length||a[0].localeCompare(b[0]));
  // reference library photos for the reviewer to compare against, fetched once per class
  const [refLib,setRefLib]=useState<Record<string,VendorRef[]>>({}),[refMaker,setRefMaker]=useState<string|null>(null);
@@ -187,7 +187,7 @@ export default function AnnotationEditor({media,workflow,detections,jobId,classe
  const needChoice=shown.filter(b=>(cands[b.key]?.length??0)>1&&b.vendor_source==='ai');
  const untagged=shown.filter(b=>vendorClass(b)&&b.vendor_source!=='reviewer');
  async function suggestAll(){const todo=untagged;if(!todo.length)return;cancelAsk.current=false;setError('');setHist(h=>({past:[...h.past.slice(-99),h.present],present:h.present,future:[]}));// one undo step for the whole run
-  for(let i=0;i<todo.length&&!cancelAsk.current&&alive.current;i++){setAsking({done:i,total:todo.length,key:todo[i].key});try{const s=await askVendor(todo[i]);if(alive.current){setVendor(todo[i].key,fromAI(s),false,true);keepCands(todo[i].key,s)}}catch(e){setError(String(e));break}}
+  for(let i=0;i<todo.length&&!cancelAsk.current&&alive.current;i++){setAsking({done:i,total:todo.length,key:todo[i].key});try{const s=await askVendor(todo[i]);if(alive.current){setVendor(todo[i].key,fromAI(s),false,true);keepCands(todo[i].key,s)}}catch(e){setError(String(e));toast.error('Manufacturer suggestions stopped',e);break}}
   if(alive.current)setAsking(null)}
  const aiTitle=aiReady?`Runs ${ai!.model} locally via Ollama`:`AI vendor model ${ai?.status.replaceAll('_',' ')||'unavailable'}${ai?.status==='model_missing'?` — run: ollama pull ${ai.model}`:ai?.status==='unreachable'?' — start Ollama':''}`;
  // a newer run finished while this image was open: refresh silently only when nothing would be lost
