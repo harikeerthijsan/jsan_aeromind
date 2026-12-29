@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,Archive,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
-import {Inspection,Site,request,json} from './api';import {InspectionDialog,NOT_RECORDED,QcBadge,QcBy,names} from './People';import {toast} from './toast';
+import {Inspection,Site,request,json} from './api';import {InspectionDialog,NOT_RECORDED,QcBadge,QcBy,TowerHistory,names} from './People';import {toast} from './toast';
 import {LocationPicker,SitesMap} from './SiteMap';
 import './sites.css';
 
@@ -105,6 +105,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
     {site.address&&<div className="st-span"><span>Address</span><b>{site.address}</b></div>}
     {site.notes&&<div className="st-span"><span>Notes</span><b className="st-notes">{site.notes}</b></div>}
    </div>
+   <TowerHistory site={site}/>
    <div className="st-section-title">Inspections</div>
    {error&&<div className="error"><AlertTriangle size={16}/>{error}</div>}
    {!rows?<p className="muted">Loading…</p>:!rows.length?<div className="st-empty-small"><Calendar size={22}/><p>No inspections yet. Create one, then upload drone photos or video to it.</p></div>

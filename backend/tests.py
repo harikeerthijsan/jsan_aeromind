@@ -1257,6 +1257,42 @@ def test_who_created_uploaded_and_approved(monkeypatch):
         assert c.post(f"/api/v1/inspections/{i['id']}/media/delete", headers=boss, json={'media_ids': [ms[0]['id']]}).status_code == 200
         with SessionLocal() as db: assert not db.query(ReviewEvent).filter_by(kind='photo', target_id=ms[0]['id']).count()
 
+def test_activity_shows_changes_deletions_and_runs(monkeypatch):
+    monkeypatch.setenv('AUTH_DISABLED', 'false')
+    with TestClient(app) as c:
+        def login(role):
+            token = c.post('/api/v1/auth/login', json={'email': f'{role}@aeromind.local', 'password': 'AeroMind@123'}).json()['token']; c.cookies.clear()
+            h = {'Authorization': 'Bearer ' + token}; return h, c.get('/api/v1/auth/me', headers=h).json()
+        (boss, B), (insp, I) = login('admin'), login('inspector')
+        feed = lambda **p: c.get('/api/v1/activity', headers=boss, params=p).json()['events']
+        s = c.post('/api/v1/sites', headers=boss, json={'code': 'ACT-1', 'name': 'Activity', 'height_m': 40}).json(); assert s['created_by'] == B['name']
+        c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'height_m': 40, 'name': 'Activity'})  # saved without a change: nothing to report
+        x = c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'height_m': 45.5}).json(); assert x['updated_by'] == B['name'] and x['updated_at']
+        c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'status': 'archived'}); c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'status': 'active'})
+        h = c.get(f"/api/v1/sites/{s['id']}/history", headers=login('viewer')[0]).json()
+        assert [e['action'] for e in h] == ['restored', 'archived', 'changed', 'created'] and h[2]['changes'] == ['Height (m): 40 → 45.5']
+        # what a second approval changed, and whose work it was
+        i = c.post('/api/v1/inspections', headers=boss, json={'site_id': s['id'], 'label': 'Changes'}).json()['id']
+        m = c.post(f'/api/v1/inspections/{i}/media', headers=insp, files={'file': ('p.jpg', b'\xff\xd8\xff\xd9', 'image/jpeg')}).json()['id']
+        box = lambda n, x, **k: {'class_name': n, 'x1': x, 'y1': 10, 'x2': x + 50, 'y2': 60, **k}
+        approve = lambda who, *boxes: c.put(f'/api/v1/media/{m}/annotations', headers=who, json={'workflow': 'manual_qc', 'image_width': 900, 'image_height': 900, 'boxes': list(boxes)}).json()['history'][0]
+        first = approve(insp, box('sector_antenna', 0, condition_grade='Good'), box('remote_radio_unit', 100), box('bolts', 200)); assert first['changes'] is None and first['after_user'] is None
+        e = approve(boss, box('sector_antenna', 0, condition_grade='Poor'), box('remote_radio_unit', 110), box('bolts', 400), box('bolts', 500))
+        assert e['after_user'] == I['name'] and e['changes'] == ['2 boxes added: bolts ×2', '1 box removed: bolts', '1 box moved or resized: remote radio unit', 'Condition: Good → Poor']
+        again = approve(boss, box('sector_antenna', 0, condition_grade='Poor'), box('remote_radio_unit', 110), box('bolts', 400), box('bolts', 500))
+        assert again['after_user'] is None and again['changes'] == ['No changes to the boxes']
+        c.post(f'/api/v1/inspections/{i}/process', headers=insp)
+        assert c.get('/api/v1/jobs', headers=boss).json()[0]['started_by'] == I['name']
+        # the deletion and the deleted photo's approvals stay in the feed
+        c.post(f'/api/v1/inspections/{i}/media/delete', headers=boss, json={'media_ids': [m]})
+        f = feed(site_id=s['id']); assert (f[0]['kind'], f[0]['action'], f[0]['changes']) == ('files', 'deleted', ['p.jpg']) and '1 photo approvals, 4 approved boxes' in f[0]['detail']
+        assert sum(e['kind'] == 'photo' and e['label'] == 'p.jpg' and e['target_id'] == -m for e in f) == 3 and f[0]['site_code'] == 'ACT-1' and f[0]['inspection_label'] == 'Changes'
+        assert {e['user_id'] for e in feed(user_id=I['id'])} == {I['id']} and {e['kind'] for e in feed(kinds='tower,run')} <= {'tower', 'run'}
+        assert feed(before_id=f[0]['id'])[0]['id'] < f[0]['id'] and not feed(since='2100-01-01T00:00:00Z') and feed(until='2100-01-01T00:00:00Z')
+        assert c.get('/api/v1/activity', headers=insp).status_code == 403 and c.get('/api/v1/activity', headers=login('manager')[0]).status_code == 200
+        gone = c.post('/api/v1/sites', headers=boss, json={'code': 'ACT-2', 'name': 'Short lived'}).json()['id']; c.delete(f'/api/v1/sites/{gone}', headers=boss)
+        assert (feed()[0]['action'], feed()[0]['label']) == ('deleted', 'ACT-2 · Short lived')
+
 def test_web_app_files_are_cached_by_name(tmp_path):
     """Hashed files are cached for good; the page itself never; a file of an earlier deployment is a 404, not index.html."""
     import os, subprocess, sys

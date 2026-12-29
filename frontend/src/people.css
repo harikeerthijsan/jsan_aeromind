@@ -7,3 +7,19 @@
 .insp-form{display:flex;flex-direction:column;gap:12px;padding-top:14px}.insp-form p{margin:0}
 .st-ins-people{display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:#5f7287}.st-ins-people b{color:#35536b;font-weight:600}
 .ann-history{margin:0 0 10px;font-size:10.5px;color:#6b7d8e}.ann-history summary{cursor:pointer}.ann-history ul{margin:6px 0 0;padding-left:16px;line-height:1.6}
+.ev-after{margin-top:4px;color:#a06a05;font-size:10.5px;font-weight:600}
+.ev-changes{margin:4px 0 0;padding-left:15px;color:#5f7287;font-size:10.5px;line-height:1.6;overflow-wrap:anywhere}.ev-changes .more{list-style:none;margin-left:-15px}
+.ev-error{color:#b34c3d}
+.tower-history{display:flex;flex-direction:column;align-items:flex-start;gap:4px;color:#5f7287;font-size:11px}.tower-history b{color:#35536b}
+.ev-list{list-style:none;margin:6px 0 0;padding:0 0 0 12px;border-left:2px solid #e3ebf1;display:flex;flex-direction:column;gap:10px}
+.panel.act-page{padding:0;overflow:hidden}
+.ann-side .ann-scroll{overflow-x:hidden}
+.act-filters{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;padding:15px 18px;background:#f8fafb;border-bottom:1px solid #e7ebef}
+.act-filters label{display:flex;flex-direction:column;gap:4px;font-size:10px;font-weight:700;color:#7d8d9c}
+.act-filters select,.act-filters input{height:36px;min-width:140px;max-width:220px;padding:0 9px;border:1px solid #dce4ea;border-radius:7px;background:#fff;color:#284158;font-size:11.5px}
+.act-refresh{margin-left:auto}.act-empty{padding:40px 20px;text-align:center}
+.act-list{list-style:none;margin:0;padding:0}.act-list>li{display:grid;grid-template-columns:34px minmax(0,1fr) auto;gap:12px;padding:14px 18px;border-bottom:1px solid #eef2f5}
+.act-list>li>div>b{color:#253b50;font-size:12.5px;overflow-wrap:anywhere}.act-list small{display:block;margin-top:2px;color:#7d8d9c;font-size:10.5px}
+.act-icon{width:34px;height:34px;display:grid;place-items:center;border-radius:9px;background:#e9f3fb;color:#1769aa}.act-icon.danger{background:#ffeee9;color:#c6463b}
+.act-who{text-align:right}.act-who b{color:#35536b;font-size:11.5px}.act-more{margin:16px auto;display:flex}
+@media(max-width:700px){.act-list>li{grid-template-columns:34px minmax(0,1fr)}.act-who{grid-column:2;text-align:left}.act-filters label{flex:1 1 130px}.act-filters select,.act-filters input{min-width:0;width:100%;max-width:none}}

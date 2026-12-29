@@ -73,6 +73,7 @@ def require_admin(request:Request)->User:
     return user
 def minimum_role(path:str,method:str)->str:
     if path.startswith('/api/v1/auth/'):return 'viewer'
+    if path.startswith('/api/v1/activity'):return 'manager'  # what everyone did, also for reading
     if method in ('GET','HEAD'):return 'viewer'
     if path.startswith('/api/v1/users'):return 'admin'
     if path=='/api/v1/inspections' and method=='POST':return 'manager'

@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 import {AlertTriangle,CheckCircle2,CircleDashed,ClipboardCheck,UserRound,X} from 'lucide-react';
-import {Inspection,QcSummary,Site,json,request} from './api';
+import {Inspection,QcSummary,ReviewEvent,Site,json,request} from './api';
 import {toast} from './toast';
 
 /** Work saved before names were recorded has none. */
@@ -19,6 +19,25 @@ export function QcBadge({qc}:{qc:QcSummary}){
 export function QcBy({qc}:{qc:QcSummary}){
  if(!qc.reviewers.length)return null;
  return <small className="qc-by">by {qc.reviewers.map(r=>`${r.name||NOT_RECORDED}${qc.reviewers.length>1?` (${r.images})`:''}`).join(', ')} · {qc.status==='done'?'finished':'last'} {onDate(qc.last_at)}</small>;
+}
+
+/** What changed, a line each; a long list opens on demand. */
+export function Changes({event}:{event:ReviewEvent}){
+ const list=event.changes||[],[all,setAll]=useState(false),most=4;
+ return <>{event.after_user&&<div className="ev-after">Changed work by {event.after_user}</div>}
+  {list.length>0&&<ul className="ev-changes">{(all?list:list.slice(0,most)).map((c,i)=><li key={i}>{c}</li>)}{!all&&list.length>most&&<li className="more"><button className="text-btn" onClick={()=>setAll(true)}>Show {list.length-most} more</button></li>}</ul>}</>;
+}
+const TOWER:Record<string,string>={created:'Added',changed:'Changed',archived:'Archived',restored:'Restored'};
+/** Who added and last changed the tower, with the full list of changes on demand. */
+export function TowerHistory({site}:{site:Site}){
+ const [events,setEvents]=useState<ReviewEvent[]|null>(null),[open,setOpen]=useState(false),[error,setError]=useState('');
+ useEffect(()=>{setEvents(null);setOpen(false)},[site.id]);
+ useEffect(()=>{if(!open)return;let live=true;setError('');request<ReviewEvent[]>(`/api/v1/sites/${site.id}/history`).then(e=>live&&setEvents(e)).catch(e=>live&&setError(String((e as Error).message||e)));return()=>{live=false}},[open,site.id,site.updated_at]);
+ return <div className="tower-history"><span>Added by <b>{site.created_by||NOT_RECORDED}</b>{site.created_at?` · ${onDate(site.created_at)}`:''}</span>
+  {site.updated_at&&<span>Last changed by <b>{site.updated_by||NOT_RECORDED}</b> · {onDateTime(site.updated_at)}</span>}
+  <button className="text-btn" aria-expanded={open} onClick={()=>setOpen(!open)}>{open?'Hide changes':'Show changes'}</button>
+  {open&&(error?<small className="ev-error">{error}</small>:!events?<small>Loading…</small>:!events.length?<small>No changes recorded yet. Changes are recorded from now on.</small>
+   :<ul className="ev-list">{events.map(e=><li key={e.id}><b>{TOWER[e.action]||e.action}</b> by {e.user_name||NOT_RECORDED} · {onDateTime(e.at)}<Changes event={e}/></li>)}</ul>)}</div>;
 }
 
 /** Create an inspection, or (with `inspection`) set who inspected the tower on site. */

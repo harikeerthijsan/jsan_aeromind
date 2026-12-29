@@ -39,6 +39,11 @@ class Site(Base):
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=now)
+    created_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    created_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    updated_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 class Inspection(Base):
     __tablename__ = 'inspections'
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -102,6 +107,8 @@ class Job(Base):
     progress: Mapped[int] = mapped_column(Integer, default=0)
     detail: Mapped[str] = mapped_column(Text, default='')
     media_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)  # uploaded files this run covers; None = the whole inspection
+    started_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    started_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 class Detection(Base):
     # A detection is an observation, not an asset; asset_id is set later by reconciliation/review.
     __tablename__ = 'detections'
@@ -139,12 +146,17 @@ class ImageReview(Base):
     reviewed_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
     reviewed_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 class ReviewEvent(Base):
-    # Every human decision, only ever added to: approving again must not hide who approved first.
+    # Every human action, only ever added to (see app/history.py): approving again must not hide who approved first.
     __tablename__ = 'review_events'
     __table_args__ = (Index('ix_review_events_target', 'kind', 'target_id'),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    kind: Mapped[str] = mapped_column(String(16))  # photo (target = media) | defect | box3d | inspection
-    target_id: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(16))  # tower | inspection | photo (target = media) | files | run | training | defect | box3d | structure | asset | model
+    target_id: Mapped[int] = mapped_column(Integer)  # negative: that row has been deleted
+    site_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inspection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    label: Mapped[str | None] = mapped_column(String(255), nullable=True)  # its name then, readable after it is deleted
+    changes: Mapped[list | None] = mapped_column(JSON, nullable=True)  # what changed, one line of text each
+    after_user: Mapped[str | None] = mapped_column(String(160), nullable=True)  # whose earlier work this changed
     action: Mapped[str] = mapped_column(String(32))  # approved | rejected | needs_evidence | moved | inspected_by ...
     detail: Mapped[str] = mapped_column(Text, default='')
     user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

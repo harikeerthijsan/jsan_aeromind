@@ -23,6 +23,7 @@ from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are b
 from . import auth
 from . import pointcloud as pointcloud_mod
 from . import photoview
+from .history import who, log_event, sign_review, previous, forget_target, row_changes, box_changes, file_list, SITE_FIELDS
 MAX_SIZE = int(os.getenv('MAX_UPLOAD_BYTES', str(500 * 1024 * 1024)))
 ALLOWED = {'image/jpeg':'.jpg','image/png':'.png','image/tiff':'.tif','video/mp4':'.mp4','video/quicktime':'.mov'}  # stored extension comes from the checked type, never the client's filename
 WORKFLOWS = {'ai_detection','manual_qc'}
@@ -164,14 +165,6 @@ def _upload_place(db,inspection_id):
 def fast_json(x):
     """The JSON FastAPI would send, for large answers: its converter visits every value in Python and took most of the time."""
     return Response(json.dumps(x,default=jsonable_encoder,ensure_ascii=False,allow_nan=False,separators=(',',':')),media_type='application/json')
-def who(request):
-    """(user id, name) of the signed-in person; (None, None) when sign-in is switched off."""
-    u=getattr(request.state,'auth_user',None);return (u.id,u.name) if u else (None,None)
-def log_event(db,request,kind,target_id,action,detail=''):
-    uid,name=who(request);db.add(ReviewEvent(kind=kind,target_id=target_id,action=action,detail=detail,user_id=uid,user_name=name))
-def sign_review(db,request,kind,row,action,detail=''):
-    """Record who decided on a defect or 3D box: the latest on the row, every decision in the history."""
-    row.reviewed_by_id,row.reviewed_by=who(request);row.reviewed_at=now();log_event(db,request,kind,row.id,action,detail)
 def to_dict(x): return {c.name:getattr(x,c.name) for c in x.__table__.columns}
 SITE_STATUSES={'active','maintenance','decommissioned','archived'}
 class SiteIn(BaseModel):
@@ -273,10 +266,11 @@ def inspection_tower(db,inspection):
 class TowerTypeIn(BaseModel):
     tower_type:str=Field(pattern='^(lattice|monopole)$')
 @app.patch('/api/v1/inspections/{inspection_id}/tower-type')
-def set_inspection_tower_type(inspection_id:int,data:TowerTypeIn,db:Session=Depends(get_db)):
+def set_inspection_tower_type(inspection_id:int,data:TowerTypeIn,request:Request,db:Session=Depends(get_db)):
     """Lattice or monopole: picks the detection model for this inspection's photos."""
     x=db.get(Inspection,inspection_id)
     if not x:raise HTTPException(404,'Inspection not found')
+    if ch:=row_changes(x,{'tower_type':data.tower_type},{}):log_event(db,request,'inspection',x.id,'changed',inspection_id=x.id,label=x.label,changes=ch)
     x.tower_type=data.tower_type;db.commit();db.refresh(x);return to_dict(x)|{'model':detector_state(data.tower_type).get('model')}
 @app.get('/health')
 def health():
@@ -302,10 +296,10 @@ def workspace(db:Session=Depends(get_db)):
 @app.get('/api/v1/sites')
 def sites(db:Session=Depends(get_db)): return [to_dict(x) for x in db.scalars(select(Site).order_by(Site.id)).all()]
 @app.post('/api/v1/sites',status_code=201)
-def create_site(data:SiteIn,db:Session=Depends(get_db)):
+def create_site(data:SiteIn,request:Request,db:Session=Depends(get_db)):
     d=_clean_site(data.model_dump())
     if db.scalar(select(Site).where(func.lower(Site.code)==d['code'].lower())): raise HTTPException(409,f"Tower ID {d['code']} already exists")
-    x=Site(**d);db.add(x);db.commit();db.refresh(x);return to_dict(x)
+    x=Site(**d);x.created_by_id,x.created_by=who(request);db.add(x);db.flush();log_event(db,request,'tower',x.id,'created',site_id=x.id,label=f'{x.code} · {x.name}');db.commit();db.refresh(x);return to_dict(x)
 def _clean_site(d):
     """Trimmed text; empty optional text becomes NULL; tower IDs are stored upper-case (TWR-004)."""
     for k in ('code','name','region','tower_type','operator','address','notes'):
@@ -315,7 +309,7 @@ def _clean_site(d):
         if k in d and d[k] is not None and len(d[k])<2:raise HTTPException(422,f'{k} needs at least 2 characters')
     return d
 @app.patch('/api/v1/sites/{site_id}')
-def update_site(site_id:int,data:SiteUpdate,db:Session=Depends(get_db)):
+def update_site(site_id:int,data:SiteUpdate,request:Request,db:Session=Depends(get_db)):
     x=db.get(Site,site_id)
     if not x:raise HTTPException(404,'Site not found')
     d=_clean_site(data.model_dump(exclude_unset=True))
@@ -323,16 +317,42 @@ def update_site(site_id:int,data:SiteUpdate,db:Session=Depends(get_db)):
     for k in ('code','name','region','tower_type','status'):
         if k in d and d[k] is None:raise HTTPException(422,f'{k} cannot be empty')
     if d.get('code') and db.scalar(select(Site).where(func.lower(Site.code)==d['code'].lower(),Site.id!=site_id)):raise HTTPException(409,f"Tower ID {d['code']} already exists")
-    for k,v in d.items():setattr(x,k,v)
+    if changes:=row_changes(x,d,SITE_FIELDS):
+        action='archived' if d.get('status')=='archived'!=x.status else 'restored' if x.status=='archived'!=d.get('status','archived') else 'changed'
+        for k,v in d.items():setattr(x,k,v)
+        x.updated_by_id,x.updated_by=who(request);x.updated_at=now();log_event(db,request,'tower',x.id,action,site_id=x.id,label=f'{x.code} · {x.name}',changes=changes)
     db.commit();db.refresh(x);return to_dict(x)
+@app.get('/api/v1/sites/{site_id}/history')
+def site_history(site_id:int,db:Session=Depends(get_db)):
+    """Changes to the tower's own record, newest first (all work on the tower is on the Activity page)."""
+    return [to_dict(e) for e in db.scalars(select(ReviewEvent).where(ReviewEvent.kind=='tower',ReviewEvent.target_id==site_id).order_by(ReviewEvent.id.desc()).limit(100)).all()]
+ACTIVITY_PAGE=100
+@app.get('/api/v1/activity')
+def activity(user_id:int|None=None,site_id:int|None=None,kinds:str='',since:dt.datetime|None=None,until:dt.datetime|None=None,before_id:int|None=None,db:Session=Depends(get_db)):
+    """Everything people did, newest first, a page at a time (before_id = the last id already shown). Managers and admins (auth.minimum_role)."""
+    utc=lambda t:t.astimezone(dt.timezone.utc) if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+    q=select(ReviewEvent)
+    if user_id:q=q.where(ReviewEvent.user_id==user_id)
+    if site_id:q=q.where(ReviewEvent.site_id==site_id)
+    if kinds:q=q.where(ReviewEvent.kind.in_(kinds.split(',')))
+    if since:q=q.where(ReviewEvent.at>=utc(since))
+    if until:q=q.where(ReviewEvent.at<utc(until))
+    if before_id:q=q.where(ReviewEvent.id<before_id)
+    rows=db.scalars(q.order_by(ReviewEvent.id.desc()).limit(ACTIVITY_PAGE+1)).all();more=len(rows)>ACTIVITY_PAGE;rows=rows[:ACTIVITY_PAGE]
+    sites=dict(db.execute(select(Site.id,Site.code).where(Site.id.in_({e.site_id for e in rows if e.site_id}))).all())
+    labels=dict(db.execute(select(Inspection.id,Inspection.label).where(Inspection.id.in_({e.inspection_id for e in rows if e.inspection_id}))).all())
+    people={i:n for i,n in db.execute(select(ReviewEvent.user_id,ReviewEvent.user_name).where(ReviewEvent.id.in_(select(func.max(ReviewEvent.id)).where(ReviewEvent.user_id.is_not(None)).group_by(ReviewEvent.user_id))))}
+    return fast_json({'events':[to_dict(e)|{'site_code':sites.get(e.site_id),'inspection_label':labels.get(e.inspection_id)} for e in rows],'more':more,
+                      'people':sorted(({'id':i,'name':n} for i,n in people.items()),key=lambda p:p['name'].lower())})
 @app.delete('/api/v1/sites/{site_id}',status_code=204)
-def delete_site(site_id:int,db:Session=Depends(get_db)):
+def delete_site(site_id:int,request:Request,db:Session=Depends(get_db)):
     """Only an empty tower can be deleted; one with inspections or assets is archived instead (its data stays)."""
     x=db.get(Site,site_id)
     if not x:raise HTTPException(404,'Site not found')
     n=db.scalar(select(func.count()).select_from(Inspection).where(Inspection.site_id==site_id))
     a=db.scalar(select(func.count()).select_from(Asset).where(Asset.site_id==site_id))
     if n or a:raise HTTPException(409,f'{x.code} has {n} inspection(s) and {a} asset(s); archive it instead of deleting')
+    forget_target(db,'tower',[x.id]);log_event(db,request,'tower',-x.id,'deleted',label=f'{x.code} · {x.name}')
     db.delete(x);db.commit();return Response(status_code=204)
 @app.get('/api/v1/sites-overview')
 def sites_overview(db:Session=Depends(get_db)):
@@ -560,14 +580,14 @@ def create_inspection(data:InspectionIn,request:Request,db:Session=Depends(get_d
     if not db.get(Site,data.site_id):raise HTTPException(404,'Site not found')
     uid,name=who(request)
     x=Inspection(site_id=data.site_id,label=data.label,inspected_by=(data.inspected_by or '').strip() or None,created_by_id=uid,created_by=name)
-    db.add(x);db.commit();db.refresh(x);return inspection_dicts(db,[x])[0]
+    db.add(x);db.flush();log_event(db,request,'inspection',x.id,'created',inspection_id=x.id,label=x.label);db.commit();db.refresh(x);return inspection_dicts(db,[x])[0]
 @app.patch('/api/v1/inspections/{inspection_id}')
 def update_inspection(inspection_id:int,data:InspectionUpdate,request:Request,db:Session=Depends(get_db)):
     """Who inspected the tower on site (typed in, so older inspections can be completed too)."""
     x=db.get(Inspection,inspection_id)
     if not x:raise HTTPException(404,'Inspection not found')
     new=(data.inspected_by or '').strip() or None
-    if new!=x.inspected_by:log_event(db,request,'inspection',x.id,'inspected_by',f'{x.inspected_by or "not recorded"} -> {new or "not recorded"}');x.inspected_by=new
+    if new!=x.inspected_by:log_event(db,request,'inspection',x.id,'changed',inspection_id=x.id,label=x.label,changes=row_changes(x,{'inspected_by':new},{}));x.inspected_by=new
     db.commit();db.refresh(x);return inspection_dicts(db,[x])[0]
 @app.post('/api/v1/inspections/{inspection_id}/media',status_code=201)
 async def upload(inspection_id:int,request:Request,file:UploadFile=File(...),db:Session=Depends(get_db)):
@@ -779,13 +799,14 @@ def copc_file(file_id:int,exp:int,sig:str,name:str,request:Request):
 def pointclouds(inspection_id:int,db:Session=Depends(get_db)):
     return [_pc_dict(x) for x in db.scalars(select(PointCloudFile).where(PointCloudFile.inspection_id==inspection_id).order_by(PointCloudFile.id)).all()]
 @app.delete('/api/v1/pointclouds/{file_id}',status_code=204)
-def delete_pointcloud(file_id:int,db:Session=Depends(get_db)):
+def delete_pointcloud(file_id:int,request:Request,db:Session=Depends(get_db)):
     x=db.get(PointCloudFile,file_id)
     if not x:raise HTTPException(404,'Point cloud not found')
     for key in {x.storage_key,x.copc_key}-{None}:(ROOT/key).unlink(missing_ok=True);storage.delete(ROOT/key)
+    log_event(db,request,'files',x.inspection_id,'deleted','1 point cloud file',inspection_id=x.inspection_id,changes=[x.filename])
     db.delete(x);db.commit();return Response(status_code=204)
 @app.post('/api/v1/inspections/{inspection_id}/pointcloud-model',status_code=202)
-def build_pointcloud_model(inspection_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
+def build_pointcloud_model(inspection_id:int,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
     """3D model from the uploaded point cloud(s): no photogrammetry (COLMAP is not used). The photos' camera positions and
     directions are read from their drone metadata, so the 3D equipment boxes work as usual. Videos take part through
     their extracted frames (made by AI detection): position and gimbal angles from the video's telemetry, the lens
@@ -801,7 +822,7 @@ def build_pointcloud_model(inspection_id:int,background:BackgroundTasks,db:Sessi
     job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in photos+videos],
             detail=f'Queued 3D model from point cloud · {sum(1 for f in files if "."+f.file_format in pointcloud_mod.CLOUD_EXT)} cloud file(s), {len(photos)} photo(s)'
                    +(f', {nframes} frame(s) of {len(videos)} video(s)' if nframes else f' ({len(videos)} video(s) without frames yet: run AI detection on them first)' if videos else ''))
-    db.add(job);db.flush();m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=True,status='queued',quality={'source':'pointcloud'});db.add(m3);db.commit()
+    start_run(db,request,job,'3D model from point cloud');m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=True,status='queued',quality={'source':'pointcloud'});db.add(m3);db.commit()
     gpu.start(background,'run_pointcloud_model',job_id=job.id,model_id=m3.id);return to_dict(job)|{'model_id':m3.id}
 def _pc_prepare(db,job_id,model_id):
     job,m3=db.get(Job,job_id),db.get(Model3D,model_id);job.status=m3.status='running';db.commit()
@@ -824,7 +845,7 @@ def _pc_apply(db,r,job_id,model_id):
 def _pc_fail(db,error,job_id,model_id):_recon_fail(db,error,job_id,model_id,True)
 gpu.register('run_pointcloud_model',prepare=_pc_prepare,apply=_pc_apply,fail=_pc_fail,progress=lambda *a,**k:_job_progress(*a,**k))  # defined further down
 @app.delete('/api/v1/media/{media_id}',status_code=204)
-def delete_media(media_id:int,db:Session=Depends(get_db)):
+def delete_media(media_id:int,request:Request,db:Session=Depends(get_db)):
     """Remove an upload (and the frames extracted from it): used to cancel an upload. Refused once the file has been
     processed or reviewed (detections, approved boxes), so review work is never lost this way."""
     m=db.get(Media,media_id)
@@ -836,6 +857,7 @@ def delete_media(media_id:int,db:Session=Depends(get_db)):
     for x in items:
         path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path);yolo_labels.delete_label(path)
         _drop_thumbs(x.id)
+    log_event(db,request,'files',m.inspection_id,'deleted','1 file, not processed yet',inspection_id=m.inspection_id,changes=[m.filename])
     for x in sorted(items,key=lambda x:x.parent_media_id is None):db.delete(x)  # frames before their video
     db.commit();return Response(status_code=204)
 @app.get('/api/v1/inspections/{inspection_id}/media')
@@ -846,7 +868,7 @@ def media(inspection_id:int,db:Session=Depends(get_db)):
     return [to_dict(m)|{'url':f'/uploads/{m.storage_key}','processed':work[m.id]>0} for m in items]
 class MediaDeleteIn(BaseModel):
     media_ids:list[int]=Field(min_length=1,max_length=20000)
-def purge_media(db,items):
+def purge_media(db,items,event):
     """Remove uploads for good: the stored files (originals, video frames, thumbnails), their detections, reviews and
     approved boxes, and the detection ids in the 3D boxes' evidence. 3D models built with a removed photo are marked:
     the build named its photos by position, so their boxes need the model rebuilt first."""
@@ -854,7 +876,7 @@ def purge_media(db,items):
     det_ids=set(db.scalars(select(Detection.id).where(Detection.media_id.in_(ids))).all())
     for model,key in ((Detection,'detections'),(ImageReview,'reviews'),(Annotation,'approved_boxes')):
         removed[key]=db.execute(delete(model).where(model.media_id.in_(ids))).rowcount or 0
-    db.execute(delete(ReviewEvent).where(ReviewEvent.kind=='photo',ReviewEvent.target_id.in_(ids)))
+    forget_target(db,'photo',ids)
     inspections={x.inspection_id for x in items}
     if det_ids:
         for c in db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.inspection_id.in_(inspections))).all():
@@ -868,6 +890,8 @@ def purge_media(db,items):
         path=ROOT/x.storage_key;path.unlink(missing_ok=True);storage.delete(path);yolo_labels.delete_label(path);removed['files']+=1
         _drop_thumbs(x.id)
     for x in sorted(items,key=lambda x:x.parent_media_id is None):db.delete(x)  # frames before their video
+    lost=[f'{removed[k]:,} {t}' for k,t in (('detections','detections'),('reviews','photo approvals'),('approved_boxes','approved boxes')) if removed[k]]
+    event.detail+=f' with {", ".join(lost)}' if lost else ''
     db.commit();return removed
 @app.post('/api/v1/inspections/{inspection_id}/media/delete')
 def delete_media_files(inspection_id:int,data:MediaDeleteIn,request:Request,db:Session=Depends(get_db)):
@@ -880,16 +904,20 @@ def delete_media_files(inspection_id:int,data:MediaDeleteIn,request:Request,db:S
     user=getattr(request.state,'auth_user',None)
     if worked and user is not None and auth.ROLE_LEVEL.get(user.role,-1)<auth.ROLE_LEVEL['manager']:
         raise HTTPException(403,'Some of these files already have detections or reviews: deleting them needs the manager role')
-    return {'deleted':len(top),'frames':len(items)-len(top),**purge_media(db,items)}
+    event=log_event(db,request,'files',inspection_id,'deleted',f'{len(top)} file{"s" if len(top)!=1 else ""}',inspection_id=inspection_id,changes=file_list([m.filename for m in top]))
+    return {'deleted':len(top),'frames':len(items)-len(top),**purge_media(db,items,event)}
+def start_run(db,request,job,name,detail=''):
+    """Add a job with the name of the person who started it."""
+    job.started_by_id,job.started_by=who(request);db.add(job);db.flush();log_event(db,request,'run',job.id,'started',detail,inspection_id=job.inspection_id,label=name)
 @app.post('/api/v1/inspections/{inspection_id}/process',status_code=202)
-def process(inspection_id:int,background:BackgroundTasks,media_ids:list[int]|None=Query(None),only_new:bool=False,db:Session=Depends(get_db)):
+def process(inspection_id:int,request:Request,background:BackgroundTasks,media_ids:list[int]|None=Query(None),only_new:bool=False,db:Session=Depends(get_db)):
     """Run YOLO over the inspection's uploaded files (videos are split into frames first).
     media_ids limits the run to those uploads; only_new skips uploads already covered by a completed run."""
     if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
     if (state:=detector_state()['status'])!='ready':
         why='the GPU worker is offline: start backend/run-worker.ps1 on the GPU machine' if state=='worker_offline' else f'YOLO detector {state}'
         x=Job(inspection_id=inspection_id,status='awaiting_worker',stage='not_configured',detail=f'{why[0].upper()+why[1:]}. This starter does not fabricate detections or model reconstructions.')
-        db.add(x);db.commit();db.refresh(x);return to_dict(x)
+        start_run(db,request,x,'AI detection','waiting: '+why);db.commit();db.refresh(x);return to_dict(x)
     top=db.scalars(select(Media.id).where(Media.inspection_id==inspection_id,Media.parent_media_id.is_(None))).all()
     if not top:raise HTTPException(409,'Upload media before processing')
     scope=None
@@ -903,7 +931,7 @@ def process(inspection_id:int,background:BackgroundTasks,media_ids:list[int]|Non
     tower=inspection_tower(db,db.get(Inspection,inspection_id))
     x=Job(inspection_id=inspection_id,kind='detection',status='queued',stage='detection',media_ids=scope,
           detail=f'Queued for YOLO detection ({tower} tower · {detector_state(tower).get("model")}) · '+(f'{len(scope)} file(s)' if scope is not None else 'all files'))
-    db.add(x);db.commit();db.refresh(x);gpu.start(background,'run_detection',job_id=x.id);return to_dict(x)
+    start_run(db,request,x,'AI detection',f'{len(scope)} file(s)');db.commit();db.refresh(x);gpu.start(background,'run_detection',job_id=x.id);return to_dict(x)
 def completed_runs(db,inspection_id):
     return db.scalars(select(Job).where(Job.inspection_id==inspection_id,Job.kind=='detection',Job.status=='completed').order_by(Job.id.desc())).all()
 def covers(job,upload_id):return job.media_ids is None or upload_id in job.media_ids
@@ -953,7 +981,7 @@ def run_detection(job_id:int):gpu.run_local('run_detection',{'job_id':job_id})
 @app.get('/api/v1/jobs')
 def jobs(db:Session=Depends(get_db)):return [to_dict(x) for x in db.scalars(select(Job).order_by(Job.id.desc())).all()]
 @app.post('/api/v1/jobs/{job_id}/cancel')
-def cancel_job(job_id:int,db:Session=Depends(get_db)):
+def cancel_job(job_id:int,request:Request,db:Session=Depends(get_db)):
     """Cancel a job still waiting for the GPU worker (e.g. a second click). A job already running there cannot be stopped part-way."""
     from .models import WorkerTask
     job=db.get(Job,job_id)
@@ -967,6 +995,7 @@ def cancel_job(job_id:int,db:Session=Depends(get_db)):
     if done!=len(tasks):db.rollback();raise HTTPException(409,'The GPU worker picked this job up just now')
     job.status='cancelled';job.stage='cancelled';job.detail='Cancelled before it started'
     for m in db.scalars(select(Model3D).where(Model3D.job_id==job_id)).all():m.status='cancelled'
+    uid,_=who(request);log_event(db,request,'run',job.id,'cancelled',inspection_id=job.inspection_id,label='AI detection' if job.kind=='detection' else '3D model',after=(job.started_by or 'Not recorded') if job.started_by_id!=uid else None)
     db.commit();return to_dict(job)
 @app.get('/api/v1/jobs/{job_id}')
 def job_detail(job_id:int,db:Session=Depends(get_db)):
@@ -1056,8 +1085,9 @@ def approve_annotations(media_id:int,data:ReviewIn,request:Request,db:Session=De
     r=db.scalar(select(ImageReview).where(ImageReview.media_id==media_id,ImageReview.frame_index==data.frame_index))
     if not r:r=ImageReview(inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index);db.add(r)
     elif not r.reviewed_by and not db.scalar(select(ReviewEvent.id).where(ReviewEvent.kind=='photo',ReviewEvent.target_id==media_id).limit(1)):
-        db.add(ReviewEvent(kind='photo',target_id=media_id,action='approved',detail=f'{r.box_count} boxes',at=r.reviewed_at));db.flush()  # approved before names were recorded
-    r.reviewed_by_id,r.reviewed_by=who(request);log_event(db,request,'photo',media_id,'approved',f'{len(data.boxes)} boxes')
+        db.add(ReviewEvent(kind='photo',target_id=media_id,action='approved',detail=f'{r.box_count} boxes',at=r.reviewed_at,label=m.filename,inspection_id=m.inspection_id));db.flush()  # approved before names were recorded
+    old=db.execute(select(Annotation.__table__).where(Annotation.review_id==r.id).order_by(Annotation.id)).all() if r.id else None  # None: first approval
+    after=previous(request,r,r.id is not None);old_notes=r.notes or '';r.reviewed_by_id,r.reviewed_by=who(request);new=[]
     r.status='approved';r.workflow=data.workflow;r.job_id=data.job_id;r.box_count=len(data.boxes);r.notes=data.notes;r.reviewed_at=now();db.flush()
     db.execute(delete(Annotation).where(Annotation.review_id==r.id))
     for b in data.boxes:
@@ -1070,7 +1100,9 @@ def approve_annotations(media_id:int,data:ReviewIn,request:Request,db:Session=De
         same=d is not None and d.class_name==name and all(abs(getattr(d,k)-v)<0.5 for k,v in zip(('x1','y1','x2','y2'),(x1,y1,x2,y2)))
         if d:d.review_status='accepted' if same else 'corrected'
         v=vendor_fields(b,name)|condition_fields(b)
-        db.add(Annotation(review_id=r.id,inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index,detection_id=b.detection_id,source='manual' if d is None else 'model' if same else 'model_edited',class_id=names[name],class_name=name,confidence=d.confidence if d else None,x1=x1,y1=y1,x2=x2,y2=y2,image_width=W,image_height=H,**v))
+        new.append(Annotation(review_id=r.id,inspection_id=m.inspection_id,media_id=media_id,frame_index=data.frame_index,detection_id=b.detection_id,source='manual' if d is None else 'model' if same else 'model_edited',class_id=names[name],class_name=name,confidence=d.confidence if d else None,x1=x1,y1=y1,x2=x2,y2=y2,image_width=W,image_height=H,**v))
+    db.add_all(new);changes=None if old is None else box_changes(old,new)+([] if old_notes==data.notes else ['Review note changed'])
+    log_event(db,request,'photo',media_id,'approved',f'{len(new)} boxes',inspection_id=m.inspection_id,label=m.filename,after=after,changes=changes)
     if data.job_id is not None:
         db.execute(update(Detection).where(Detection.job_id==data.job_id,Detection.media_id==media_id,Detection.frame_index==data.frame_index,Detection.id.not_in(ids)).values(review_status='rejected'))
     db.commit()
@@ -1259,15 +1291,15 @@ def _scale_prepare(db,model_id):
     return {'work':f'{m.inspection_id}_{m.job_id}','photos':_photo_keys(db.scalars(select(Media).where(Media.id.in_(job.media_ids or []))).all() if job else [])}
 gpu.register('model_scale',prepare=_scale_prepare,apply=lambda db,result,model_id:_set_scale(db,db.get(Model3D,model_id),result),lane='quick')
 @app.put('/api/v1/models/{model_id}/scale')
-def set_model_scale(model_id:int,data:ScaleIn,background:BackgroundTasks,db:Session=Depends(get_db)):
+def set_model_scale(model_id:int,data:ScaleIn,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
     """Manual calibration: a reviewer measured something of known length (e.g. a 2.6 m antenna) in the model. A Generate CAD
     waiting for a scale then goes on."""
-    m=_completed_model(db,model_id);out=_set_scale(db,m,{'method':'manual',**data.model_dump(exclude_none=True)})
+    m=_completed_model(db,model_id);log_event(db,request,'model',model_id,'scaled',inspection_id=m.inspection_id,label=f'3D model #{model_id}');out=_set_scale(db,m,{'method':'manual',**data.model_dump(exclude_none=True)})
     if ((m.quality or {}).get('structures_fit') or {}).get('state')=='needs_scale':_fit_state(db,m,'queued');gpu.start(background,'fit_structures',model_id=model_id)
     return out
 @app.delete('/api/v1/models/{model_id}/scale',status_code=204)
-def clear_model_scale(model_id:int,db:Session=Depends(get_db)):
-    _set_scale(db,_completed_model(db,model_id),None);return Response(status_code=204)
+def clear_model_scale(model_id:int,request:Request,db:Session=Depends(get_db)):
+    m=_completed_model(db,model_id);log_event(db,request,'model',model_id,'scale_removed',inspection_id=m.inspection_id,label=f'3D model #{model_id}');_set_scale(db,m,None);return Response(status_code=204)
 def model_dict(x):
     d=to_dict(x);files=(x.quality or {}).get('files',{});base=f'/recon/{x.inspection_id}_{x.job_id}/'
     return d|{'urls':{k:base+v for k,v in files.items()}}
@@ -1326,14 +1358,14 @@ def reconcile_registrations(db,model,inspection,candidates):
     removed=0
     for row in mutable:
         if row.id not in used:
-            if row.status=='needs_review':db.execute(delete(ReviewEvent).where(ReviewEvent.kind=='box3d',ReviewEvent.target_id==row.id));db.delete(row);removed+=1
+            if row.status=='needs_review':forget_target(db,'box3d',[row.id]);db.delete(row);removed+=1
             else:preserved+=1  # keep an explicit needs-adjustment decision even if a rebuild cannot reproduce it
     return {'created':created,'updated':updated,'preserved':preserved,'removed':removed}
 @app.patch('/api/v1/registrations/{candidate_id}')
 def review_registration(candidate_id:int,data:RegistrationReviewIn,request:Request,db:Session=Depends(get_db)):
     row=db.get(RegistrationCandidate,candidate_id)
     if not row:raise HTTPException(404,'3D registration candidate not found')
-    row.status=_registration_status(data.status);sign_review(db,request,'box3d',row,row.status);db.commit();db.refresh(row);return to_dict(row)
+    was,row.status=row.status,_registration_status(data.status);sign_review(db,request,'box3d',row,row.status,was,inspection_id=row.inspection_id,site_id=row.site_id,label=row.class_name);db.commit();db.refresh(row);return to_dict(row)
 @app.patch('/api/v1/registrations/{candidate_id}/geometry')
 def move_registration(candidate_id:int,data:RegistrationGeometryIn,request:Request,db:Session=Depends(get_db)):
     row=db.get(RegistrationCandidate,candidate_id)
@@ -1341,7 +1373,7 @@ def move_registration(candidate_id:int,data:RegistrationGeometryIn,request:Reque
     if row.status!='needs_adjustment':raise HTTPException(409,'Mark the 3D box as needs adjustment before moving it')
     row.x,row.y,row.z=data.x,data.y,data.z
     if data.yaw is not None:row.yaw=(data.yaw+math.pi)%(2*math.pi)-math.pi
-    log_event(db,request,'box3d',row.id,'moved')
+    log_event(db,request,'box3d',row.id,'moved',inspection_id=row.inspection_id,site_id=row.site_id,label=row.class_name,after=previous(request,row,row.reviewed_at is not None))
     db.commit();db.refresh(row);return to_dict(row)
 @app.post('/api/v1/models/{model_id}/registrations/review')
 def review_registrations(model_id:int,data:RegistrationBulkReviewIn,request:Request,db:Session=Depends(get_db)):
@@ -1349,7 +1381,7 @@ def review_registrations(model_id:int,data:RegistrationBulkReviewIn,request:Requ
     ids=set(data.candidate_ids);rows=list(db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==model_id,RegistrationCandidate.id.in_(ids))))
     if len(rows)!=len(ids):raise HTTPException(404,'One or more 3D registration candidates were not found in this model')
     status=_registration_status(data.status)
-    for row in rows:row.status=status;sign_review(db,request,'box3d',row,status)
+    for row in rows:was,row.status=row.status,status;sign_review(db,request,'box3d',row,status,was,inspection_id=row.inspection_id,site_id=row.site_id,label=row.class_name)
     db.commit();all_rows=db.scalars(select(RegistrationCandidate).where(RegistrationCandidate.model_id==model_id).order_by(RegistrationCandidate.class_name,RegistrationCandidate.id)).all()
     return {'model_id':model_id,'updated_count':len(rows),'status':status,'candidates':[to_dict(row) for row in all_rows]}
 # ---------- Photo 3D view: measure on the drone photos, the 3D model's point cloud behind every pixel ----------
@@ -1402,7 +1434,7 @@ def auto_boxes(db,model)->bool:
     except Exception as e:
         print(f'3D boxes for model {getattr(model,"id",None)} not queued: {e}',flush=True);return False
 @app.post('/api/v1/models/{model_id}/register-assets')
-def register_assets(model_id:int,background:bool=False):
+def register_assets(model_id:int,request:Request,background:bool=False):
     """Create conservative, review-only 3D candidates from high-confidence 2D boxes and COLMAP feature tracks.
     background=true queues it on the GPU worker and returns at once (large inspections take minutes): poll .../registrations/status."""
     if background and gpu.REMOTE:
@@ -1410,9 +1442,13 @@ def register_assets(model_id:int,background:bool=False):
             m=db.get(Model3D,model_id)
             if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
             t=_boxes_task(db,model_id)
-            if not (t and t.status in ('queued','running')):gpu.submit('register_assets',{'model_id':model_id})
+            if not (t and t.status in ('queued','running')):
+                gpu.submit('register_assets',{'model_id':model_id});log_event(db,request,'run',model_id,'started',inspection_id=m.inspection_id,label='3D equipment boxes');db.commit()
         return JSONResponse({'model_id':model_id,'status':'queued'},202)
-    return gpu.call('register_assets',model_id=model_id)
+    out=gpu.call('register_assets',model_id=model_id)
+    with SessionLocal() as db:
+        if m:=db.get(Model3D,model_id):log_event(db,request,'run',model_id,'started',inspection_id=m.inspection_id,label='3D equipment boxes');db.commit()
+    return out
 @app.get('/api/v1/models/{model_id}/registrations/status')
 def registrations_status(model_id:int,db:Session=Depends(get_db)):
     """Is a 3D box placement queued or running for this model, and how did the last one end."""
@@ -1534,20 +1570,21 @@ def auto_fit(db,model)->bool:
 class FitIn(BaseModel):
     tower_type:str|None=Field(None,pattern='^(monopole|lattice|other)$')
 @app.post('/api/v1/models/{model_id}/fit-structures',status_code=202)
-def fit_structures(model_id:int,background:BackgroundTasks,data:FitIn|None=None,db:Session=Depends(get_db)):
+def fit_structures(model_id:int,request:Request,background:BackgroundTasks,data:FitIn|None=None,db:Session=Depends(get_db)):
     """Generate CAD: fit (again) the monopoles in a point-cloud model, LiDAR or photo-built (dense); a photo model is first
     scaled and placed on the map from its photos' GPS. CAD members for the 3D Twin and values compared between surveys."""
     m=db.get(Model3D,model_id)
     if not m or m.status!='completed':raise HTTPException(404,'Completed 3D model not found')
     src=_cad_source(m)
     if not src:raise HTTPException(400,'Fitting structures needs a point-cloud model')
+    if src=='photos' and not ((m.quality or {}).get('files') or {}).get('dense_ply'):raise HTTPException(400,'Build the dense photo model first: structures are fitted to its dense point cloud')
     if data and data.tower_type:m.quality={**(m.quality or {}),'cad_tower_type':data.tower_type}  # this model: as chosen in the dialog
     else:m.quality={k:v for k,v in (m.quality or {}).items() if k!='cad_tower_type'}
     kind=_tower_type(db,m);m.quality={**m.quality,'cad_tower_type':kind};ins=db.get(Inspection,m.inspection_id)
     if ins and not ins.tower_type and kind in ('monopole','lattice'):ins.tower_type=kind  # remembered: detection uses the same choice
+    log_event(db,request,'run',model_id,'started',f'{kind} tower',inspection_id=m.inspection_id,label='CAD model')
     db.commit();q=m.quality or {}
     if src=='photos':  # scaled and placed on the map first (from the photos' GPS / RTK), once
-        if not (q.get('files') or {}).get('dense_ply'):raise HTTPException(400,'Build the dense photo model first: structures are fitted to its dense point cloud')
         if 'georef' not in q:
             _fit_state(db,m,'preparing',step='scale');gpu.start(background,'model_georef',model_id=model_id,then_fit=True);return {'model_id':model_id,'state':'preparing'}
         if not q.get('scale'):
@@ -1741,10 +1778,13 @@ class StructureUpdate(BaseModel):
     label:str|None=Field(None,min_length=1,max_length=80)
     retired:bool|None=None
 @app.patch('/api/v1/structures/{structure_id}')
-def update_structure(structure_id:int,data:StructureUpdate,db:Session=Depends(get_db)):
+def update_structure(structure_id:int,data:StructureUpdate,request:Request,db:Session=Depends(get_db)):
     """Rename a structure, or retire it (a reviewer's call: one missing from a survey is never retired automatically)."""
     s=db.get(Structure,structure_id)
     if not s:raise HTTPException(404,'Structure not found')
+    ch=row_changes(s,{'label':data.label.strip()},{'label':'Name'}) if data.label and data.label.strip() else []
+    if data.retired is not None and data.retired!=(s.retired_at is not None):ch.append('Retired' if data.retired else 'Back in use')
+    if ch:log_event(db,request,'structure',s.id,'changed',site_id=s.site_id,label=s.label,changes=ch)
     if data.label is not None:s.label=data.label.strip() or s.label
     if data.retired is not None:s.retired_at=(s.retired_at or now()) if data.retired else None
     db.commit();db.refresh(s);return to_dict(s)
@@ -1781,7 +1821,7 @@ def _register_apply(db,candidates,model_id):
             'reconciliation':reconciliation,'warning':'Geometry-derived review candidates; approve verified boxes before promoting them to canonical assets.'}
 gpu.register('register_assets',prepare=_register_prepare,apply=_register_apply,lane='quick')
 @app.post('/api/v1/inspections/{inspection_id}/reconstruct',status_code=202)
-def start_reconstruction(inspection_id:int,background:BackgroundTasks,dense:bool=False,media_ids:list[int]|None=Query(None),db:Session=Depends(get_db)):
+def start_reconstruction(inspection_id:int,request:Request,background:BackgroundTasks,dense:bool=False,media_ids:list[int]|None=Query(None),db:Session=Depends(get_db)):
     """Build a 3D model from the inspection's photos and videos (COLMAP). dense=true adds a detailed point cloud and mesh (much slower)."""
     if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
     if (s:=colmap_state())!='ready':
@@ -1796,10 +1836,10 @@ def start_reconstruction(inspection_id:int,background:BackgroundTasks,dense:bool
     job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in use+videos],
             detail=f'Queued 3D reconstruction ({"dense" if dense else "sparse"}) · '
                    +(f'{len(use)} of {len(photos)} photos spread over the flight' if len(use)<len(photos) else f'{len(photos)} photo(s)')+f', {len(videos)} video(s)')
-    db.add(job);db.flush();m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=dense,status='queued',quality={});db.add(m3);db.commit()
+    start_run(db,request,job,f'3D model ({"dense" if dense else "sparse"})',f'{len(use)} photo(s), {len(videos)} video(s)');m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=dense,status='queued',quality={});db.add(m3);db.commit()
     gpu.start(background,'run_reconstruction',job_id=job.id,model_id=m3.id,dense=dense);return to_dict(job)|{'model_id':m3.id}
 @app.post('/api/v1/models/{model_id}/densify',status_code=202)
-def densify_model(model_id:int,background:BackgroundTasks,db:Session=Depends(get_db)):
+def densify_model(model_id:int,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
     """Dense point cloud + mesh from a finished sparse model, reusing its camera solution (no new feature matching)."""
     src=db.get(Model3D,model_id)
     if not src or src.job_id is None:raise HTTPException(404,'Model not found')
@@ -1808,7 +1848,7 @@ def densify_model(model_id:int,background:BackgroundTasks,db:Session=Depends(get
     old=db.get(Job,src.job_id)
     job=Job(inspection_id=src.inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=old.media_ids if old else [],
             detail=f'Queued dense model from sparse model #{src.id}')
-    db.add(job);db.flush();m3=Model3D(inspection_id=src.inspection_id,job_id=job.id,dense=True,status='queued',quality={'source_model':src.id});db.add(m3);db.commit()
+    start_run(db,request,job,'3D model (dense)',f'from sparse model #{src.id}');m3=Model3D(inspection_id=src.inspection_id,job_id=job.id,dense=True,status='queued',quality={'source_model':src.id});db.add(m3);db.commit()
     gpu.start(background,'run_reconstruction',job_id=job.id,model_id=m3.id,dense=True,source_model_id=src.id);return to_dict(job)|{'model_id':m3.id}
 # 3D job: prepare (file list or source build) -> tasks.reconstruct_model on the GPU -> apply (model row)
 def _recon_prepare(db,job_id,model_id,dense,source_model_id=None):
@@ -1841,10 +1881,12 @@ def assets(site_id:int|None=None,db:Session=Depends(get_db)):
     if site_id:q=q.where(Asset.site_id==site_id)
     return [to_dict(x) for x in db.scalars(q.order_by(Asset.id)).all()]
 @app.patch('/api/v1/assets/{asset_id}')
-def update_asset(asset_id:int,data:AssetUpdate,db:Session=Depends(get_db)):
+def update_asset(asset_id:int,data:AssetUpdate,request:Request,db:Session=Depends(get_db)):
     x=db.get(Asset,asset_id)
     if not x:raise HTTPException(404,'Asset not found')
-    for k,v in data.model_dump(exclude_unset=True).items():setattr(x,k,v)
+    d=data.model_dump(exclude_unset=True)
+    if ch:=row_changes(x,d,{}):log_event(db,request,'asset',x.id,'changed',site_id=x.site_id,label=x.code,changes=ch)
+    for k,v in d.items():setattr(x,k,v)
     db.commit();db.refresh(x);return to_dict(x)
 @app.get('/api/v1/defects')
 def defects(db:Session=Depends(get_db)):return [to_dict(x) for x in db.scalars(select(Defect).order_by(Defect.id)).all()]
@@ -1853,7 +1895,7 @@ def review(defect_id:int,data:DefectDecision,request:Request,db:Session=Depends(
     if data.status not in {'approved','rejected','needs_evidence'}:raise HTTPException(422,'Invalid review status')
     x=db.get(Defect,defect_id)
     if not x:raise HTTPException(404,'Defect not found')
-    x.review_status=data.status;x.notes=data.notes;sign_review(db,request,'defect',x,data.status,data.notes);db.commit();db.refresh(x);return to_dict(x)
+    was,x.review_status=x.review_status,data.status;x.notes=data.notes;a=db.get(Asset,x.asset_id);sign_review(db,request,'defect',x,data.status,was,data.notes,site_id=a.site_id if a else None,label=f'{x.defect_type}{f" on {a.code}" if a else ""}');db.commit();db.refresh(x);return to_dict(x)
 @app.get('/api/v1/exports/assets.csv')
 def assets_csv(db:Session=Depends(get_db)):
     output=io.StringIO();writer=csv.writer(output)
@@ -1935,7 +1977,7 @@ def start_training(data:TrainingIn,request:Request,background:BackgroundTasks,db
     user=getattr(request.state,'auth_user',None)
     run=TrainingRun(name=name,tower_type=data.tower_type,source_model=data.source_model,inspection_ids=sorted({i.id for _,_,i in rows}),params=params,
                     class_names=class_list(db),epochs=params['epochs'],detail=f'Queued: {len(rows)} approved images from {data.source_model}',created_by=user.email if user else None)
-    db.add(run);db.commit();db.refresh(run);gpu.start(background,'train_model',run_id=run.id);return to_dict(run)
+    db.add(run);db.flush();log_event(db,request,'training',run.id,'started',f'{len(rows)} approved images',label=run.name);db.commit();db.refresh(run);gpu.start(background,'train_model',run_id=run.id);return to_dict(run)
 def _train_prepare(db,run_id):
     run=db.get(TrainingRun,run_id)
     if run.status not in ('queued','running'):raise HTTPException(409,'Training run was cancelled')
@@ -1993,25 +2035,25 @@ def _run(db,run_id):
 @app.get('/api/v1/training/runs/{run_id}')
 def training_run(run_id:int,db:Session=Depends(get_db)):return to_dict(_run(db,run_id))
 @app.post('/api/v1/training/runs/{run_id}/cancel')
-def cancel_training(run_id:int,db:Session=Depends(get_db)):
+def cancel_training(run_id:int,request:Request,db:Session=Depends(get_db)):
     """Stop a run: a queued one never starts; a running one stops after the current epoch and keeps its weights so far.
     Asking again while it is stopping marks it stopped (e.g. the server restarted and the run is gone)."""
     run=_run(db,run_id)
     if run.status=='queued' or run.status=='cancelling':run.status='cancelled';run.finished_at=now();run.detail='Cancelled'+(' (forced)' if run.stage!='queued' else ' before it started')
     elif run.status=='running':run.status='cancelling';run.detail='Stopping after the current epoch…'
     else:raise HTTPException(409,f'Training run is {run.status}')
-    db.commit();return to_dict(run)
+    log_event(db,request,'training',run.id,'cancelled',label=run.name);db.commit();return to_dict(run)
 class ActivateIn(BaseModel):
     tower_type:str=Field(pattern='^(lattice|monopole)$')
 @app.post('/api/v1/training/runs/{run_id}/activate')
-def activate_training(run_id:int,data:ActivateIn,db:Session=Depends(get_db)):
+def activate_training(run_id:int,data:ActivateIn,request:Request,db:Session=Depends(get_db)):
     """Use the run's best.pt as the detection model for lattice or monopole towers (the old model is backed up)."""
     run=_run(db,run_id)
     if run.status not in ('completed','cancelled') or not run.best_path:raise HTTPException(409,'This run has no saved best.pt to use')
     res=gpu.call('activate_trained_model',run_id=run.id,tower_type=data.tower_type)
     run=db.get(TrainingRun,run_id);db.refresh(run)
     run.activated_as=[*[a for a in (run.activated_as or [])],{'tower_type':data.tower_type,'at':now().isoformat(),'path':res.get('path'),'backup':res.get('backup')}]
-    db.commit();return {'run':to_dict(run),**res}
+    log_event(db,request,'training',run.id,'activated',f'now detects {data.tower_type} towers',label=run.name);db.commit();return {'run':to_dict(run),**res}
 TRAIN_FILES={'.pt':'application/octet-stream','.csv':'text/csv','.png':'image/png','.jpg':'image/jpeg','.yaml':'text/yaml'}
 @app.get('/api/v1/training/runs/{run_id}/files/{name:path}')
 def training_file(run_id:int,name:str,db:Session=Depends(get_db)):
@@ -2024,13 +2066,14 @@ def training_file(run_id:int,name:str,db:Session=Depends(get_db)):
     ext=path.suffix.lower();fname=f'{run.name}_{path.name}' if ext=='.pt' else path.name
     return FileResponse(path,media_type=TRAIN_FILES.get(ext,'application/octet-stream'),filename=fname if ext in ('.pt','.csv','.yaml') else None)
 @app.delete('/api/v1/training/runs/{run_id}',status_code=204)
-def delete_training(run_id:int,files:bool=False,db:Session=Depends(get_db)):
+def delete_training(run_id:int,request:Request,files:bool=False,db:Session=Depends(get_db)):
     """Remove a finished run from the list; files=true also deletes its folder (weights, dataset copy, plots)."""
     run=_run(db,run_id)
     if run.status in TRAIN_ACTIVE:raise HTTPException(409,'Stop the run first')
     if files and not gpu.REMOTE:
         shutil.rmtree(training.TRAIN_DIR/'runs'/run.name,ignore_errors=True)
         for rel in run.files or []:storage.delete(training.TRAIN_DIR/rel)
+    forget_target(db,'training',[run.id]);log_event(db,request,'training',-run.id,'deleted','with its files' if files else '',label=run.name)
     db.delete(run);db.commit();return Response(status_code=204)
 
 # ---------- the built web app (production: one service serves the API and the frontend) ----------

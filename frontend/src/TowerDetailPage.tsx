@@ -1,5 +1,6 @@
 import {ArrowRight,Box,CalendarDays,Database,MapPin,Plus,RadioTower,ShieldAlert,UploadCloud} from 'lucide-react';
 import {Asset,Inspection,Site} from './api';
+import {TowerHistory} from './People';
 import './tower-detail.css';
 
 type Props={site:Site|undefined;inspections:Inspection[];assets:Asset[];canInspect:boolean;canManage:boolean;go:(page:string)=>void;onCreateInspection:()=>void};
@@ -27,7 +28,7 @@ export default function TowerDetailPage({site,inspections,assets,canInspect,canM
 
   <div className="td-grid">
    <section className="td-panel td-information"><div className="td-panel-head"><div><h2>Site information</h2><p>Core tower record and location details</p></div></div><dl>
-    <div><dt>Tower type</dt><dd>{site.tower_type||'Not specified'}</dd></div><div><dt>Operator</dt><dd>{site.operator||'Not specified'}</dd></div><div><dt>Region</dt><dd>{site.region||'Not specified'}</dd></div><div><dt>Coordinates</dt><dd>{site.latitude!=null&&site.longitude!=null?`${site.latitude.toFixed(6)}, ${site.longitude.toFixed(6)}`:'Not mapped'}</dd></div><div className="wide"><dt>Address</dt><dd>{site.address||'No address added'}</dd></div><div className="wide"><dt>Notes</dt><dd>{site.notes||'No site notes'}</dd></div>
+    <div><dt>Tower type</dt><dd>{site.tower_type||'Not specified'}</dd></div><div><dt>Operator</dt><dd>{site.operator||'Not specified'}</dd></div><div><dt>Region</dt><dd>{site.region||'Not specified'}</dd></div><div><dt>Coordinates</dt><dd>{site.latitude!=null&&site.longitude!=null?`${site.latitude.toFixed(6)}, ${site.longitude.toFixed(6)}`:'Not mapped'}</dd></div><div className="wide"><dt>Address</dt><dd>{site.address||'No address added'}</dd></div><div className="wide"><dt>Notes</dt><dd>{site.notes||'No site notes'}</dd></div><div className="wide"><dt>Record</dt><dd><TowerHistory site={site}/></dd></div>
    </dl></section>
 
    <section className="td-panel td-shortcuts"><div className="td-panel-head"><div><h2>Quick access</h2><p>Continue working with this tower</p></div></div><div>
