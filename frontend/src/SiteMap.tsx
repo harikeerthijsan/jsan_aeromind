@@ -6,7 +6,7 @@ import {Crosshair,Loader2,MapPin,Maximize2,Search,X} from 'lucide-react';
 /** Leaflet maps for Projects & Sites: OpenStreetMap tiles (no key; attribution required), div-based markers styled in sites.css. */
 export type MapSite={id:number;code:string;name:string;status:string;latitude?:number|null;longitude?:number|null};
 const TILES='https://tile.openstreetmap.org/{z}/{x}/{y}.png',ATTRIBUTION='&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a> contributors';
-const HOME:L.LatLngTuple=[22.5,79.0],HOME_ZOOM=5;  // India, until there are towers to fit
+const HOME:L.LatLngTuple=[22.5,79.0],HOME_ZOOM=5,FOCUS_ZOOM=16;  // India, until there are towers to fit
 const located=(s:MapSite)=>s.latitude!=null&&s.longitude!=null;
 const round6=(v:number)=>Math.round(v*1e6)/1e6;
 const esc=(t:string)=>t.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
@@ -33,8 +33,9 @@ const towerSvg=`<svg viewBox="0 0 44 58" aria-hidden="true">
 const pinIcon=(s:MapSite,on:boolean)=>L.divIcon({className:'st-pin st-tower-pin'+(on?' on':''),iconSize:[44,58],iconAnchor:[22,53],
  html:`<span class="st-tower ${esc(s.status)}">${towerSvg}</span><b>${esc(s.code)}</b>`});
 
-/** Every tower with coordinates; clicking one calls onSelect (the page opens its detail panel). */
-export function SitesMap({sites,selectedId,onSelect}:{sites:MapSite[];selectedId:number|null;onSelect:(id:number)=>void}){
+/** Every tower with coordinates; clicking one calls onSelect (the page opens its detail panel). When focusId changes the
+ * map zooms in on that tower, or back out to all towers if it has no location. */
+export function SitesMap({sites,selectedId,focusId=null,onSelect}:{sites:MapSite[];selectedId:number|null;focusId?:number|null;onSelect:(id:number)=>void}){
  const {el,map,ready}=useMap(),layer=useRef<L.LayerGroup|null>(null),fitted=useRef('');
  const fit=()=>{const m=map.current,pts=sites.filter(located).map(s=>[s.latitude!,s.longitude!] as L.LatLngTuple);if(!m)return;
   if(pts.length>1)m.fitBounds(pts,{padding:[50,50],maxZoom:14});else if(pts.length===1)m.setView(pts[0],13);else m.setView(HOME,HOME_ZOOM)};
@@ -47,6 +48,12 @@ export function SitesMap({sites,selectedId,onSelect}:{sites:MapSite[];selectedId
   if(key!==fitted.current){fitted.current=key;fit()}  // re-fit only when the set of locations changes, not on selection
   declutter();
  },[sites,selectedId,ready]);
+ useEffect(()=>{const m=map.current;if(!m||!ready||focusId==null)return;  // after the fit above, so a tower picked early still wins
+  const s=sites.find(x=>x.id===focusId);
+  if(!s||!located(s)){fit();return}
+  const to:L.LatLngTuple=[s.latitude!,s.longitude!];
+  if(matchMedia('(prefers-reduced-motion: reduce)').matches)m.setView(to,FOCUS_ZOOM,{animate:false});else m.flyTo(to,FOCUS_ZOOM,{duration:1.2});
+ },[focusId,ready]);
  // nearby towers' ID labels would overlap at low zoom: hide a label that collides with one already shown (selected first);
  // the pin stays and its name shows on hover. Zooming in brings the labels back.
  const declutter=()=>{const el0=el.current;if(!el0)return;const shown:DOMRect[]=[];

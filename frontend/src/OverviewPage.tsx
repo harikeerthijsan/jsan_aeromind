@@ -70,11 +70,13 @@ function LatestInspection({latest,go,selectSite}:{latest:NonNullable<Overview['l
  </section>;
 }
 
-function TowerLocations({sites,go,selectSite}:{sites:OvSite[];go:(p:string)=>void;selectSite:(id:number)=>void}){
+function TowerLocations({sites,selectedId,focusId,go,selectSite}:{sites:OvSite[];selectedId:number|null;focusId:number|null;go:(p:string)=>void;selectSite:(id:number)=>void}){
  const located=sites.filter(s=>s.latitude!=null&&s.longitude!=null).length;
+ const picked=focusId==null?undefined:sites.find(s=>s.id===focusId),unplaced=picked&&(picked.latitude==null||picked.longitude==null)?picked:null;
  return <section className="ov-card ov-map-card"><div className="ov-map-head"><div><span className="ov-map-icon"><MapPin size={17}/></span><div><h3>Tower Sites Locations</h3><small>{located} of {sites.length} tower site{sites.length===1?'':'s'} mapped</small></div></div>
   <button type="button" onClick={()=>go('projects')}>Manage locations</button></div>
-  <SitesMap sites={sites} selectedId={null} onSelect={id=>{selectSite(id);go('tower')}}/>
+  <SitesMap sites={sites} selectedId={selectedId} focusId={focusId} onSelect={id=>{selectSite(id);go('tower')}}/>
+  {located>0&&unplaced&&<div className="ov-map-empty" role="status">{unplaced.code} has no location yet, so the map shows all towers. Add its latitude and longitude under Manage locations.</div>}
   {!located&&<div className="ov-map-empty">Add latitude and longitude under Projects &amp; Sites to place towers on the map.</div>}
  </section>;
 }
@@ -108,8 +110,11 @@ function JobsTable({jobs,go}:{jobs:Overview['jobs'];go:(p:string)=>void}){
     <button disabled={page>=pages-1} onClick={()=>setPage(page+1)} aria-label="Next page"><ChevronRight size={15}/></button></div></div></div></section>;
 }
 
-export default function OverviewPage({go,selectSite}:{go:(page:string)=>void;selectSite:(id:number)=>void}){
+export default function OverviewPage({selectedId,go,selectSite}:{selectedId:number|null;go:(page:string)=>void;selectSite:(id:number)=>void}){
  const [data,setData]=useState<Overview|null>(null),[error,setError]=useState('');
+ // the map opens on all towers and zooms in only once another tower is picked at the top of the page
+ const [focusId,setFocusId]=useState<number|null>(null),shown=useRef(selectedId);
+ useEffect(()=>{if(shown.current===selectedId)return;if(shown.current!=null)setFocusId(selectedId);shown.current=selectedId},[selectedId]);
  useEffect(()=>{let live=true;const load=()=>request<Overview>('/api/v1/overview').then(d=>{if(live){setData(d);setError('')}}).catch(e=>live&&setError(String(e)));load();const t=setInterval(load,60000);return()=>{live=false;clearInterval(t)}},[]);
  if(error&&!data)return <div className="error">{error}</div>;
  if(!data)return <div className="ov-loading">Loading overview…</div>;
@@ -122,7 +127,7 @@ export default function OverviewPage({go,selectSite}:{go:(page:string)=>void;sel
      <div className="ov-hero-foot"><span><RadioTower size={13}/>{t.sites} towers</span><span><Layers size={13}/>{t.models} 3D models</span><span className={t.items_with_defects?'warn':''}><ShieldAlert size={13}/>{t.items_with_defects} defects</span></div></section>
     <Activity data={data.activity}/>
    </div>
-   <TowerLocations sites={data.sites} go={go} selectSite={selectSite}/>
+   <TowerLocations sites={data.sites} selectedId={selectedId} focusId={focusId} go={go} selectSite={selectSite}/>
    <TowerCards sites={data.sites} go={go} selectSite={selectSite}/>
    <JobsTable jobs={data.jobs} go={go}/>
   </div>
