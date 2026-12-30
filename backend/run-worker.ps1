@@ -11,8 +11,11 @@ $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path $python)) { $python = 'python' }
 # A stopped launcher leaves its worker running: end it so a restart never runs two workers
 Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object { $_.CommandLine -match '-m app\.worker' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+# Windows PowerShell turns each stderr line (YOLO training progress bars) into an error, and 'Stop' would end this
+# launcher on the first one, orphaning the worker: log stderr as plain lines instead
+$ErrorActionPreference = 'Continue'
 while ($true) {   # restart after a crash or a lost connection
-    & $python -m app.worker
+    & $python -m app.worker 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -eq 0) { break }
     Write-Host "Worker exited ($LASTEXITCODE); restarting in 10 s" -ForegroundColor Yellow
     Start-Sleep -Seconds 10
