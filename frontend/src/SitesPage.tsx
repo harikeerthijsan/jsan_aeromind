@@ -79,7 +79,7 @@ function Confirm({title,body,action,danger,onCancel,onConfirm}:{title:string;bod
 function Progress({done,total}:{done:number;total:number}){const pct=total?Math.round(done*100/total):0;
  return <div className="st-progress" title={`${done} of ${total} images approved in QC`}><div><i style={{width:pct+'%'}}/></div><small>{total?`${done}/${total}`:'—'}</small></div>}
 
-function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>void;canManage:boolean}){
+function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>Promise<unknown>;canManage:boolean}){
  const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[adding,setAdding]=useState(false);
  const load=()=>request<InspectionRow[]>(`/api/v1/sites/${site.id}/inspections-summary`).then(setRows).catch(e=>setError(errText(e)));
  useEffect(()=>{setRows(null);setError('');setAdding(false);load()},[site.id]);
@@ -95,7 +95,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
    <button className="btn outline" onClick={()=>open('twin')}><Layers size={14}/>Digital twin</button>
    {canManage&&<button className="btn outline" onClick={onEdit}><Edit3 size={14}/>Edit</button>}
   </div>
-  {adding&&<InspectionDialog site={site} onClose={()=>setAdding(false)} onSaved={async()=>{await load();reload()}}/>}
+  {adding&&<InspectionDialog site={site} onClose={()=>setAdding(false)} onSaved={async()=>{await reload();open('upload')}}/>}
   <div className="st-drawer-body">
    <div className="st-kpis"><div><strong>{s.inspections}</strong><small>Inspections</small></div><div><strong>{s.photos}</strong><small>Photos{s.videos?` · ${s.videos} video`:''}</small></div><div><strong>{s.models}</strong><small>3D models</small></div><div className={s.items_with_defects?'warn':''}><strong>{s.items_with_defects}</strong><small>With defects</small></div></div>
    <div className="st-details">
@@ -129,7 +129,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
  </aside></div>;
 }
 
-type Props={go:(page:string)=>void;selectSite:(id:number)=>void;onChanged:()=>void;addSignal:number;canManage:boolean};
+type Props={go:(page:string)=>void;selectSite:(id:number)=>void;onChanged:()=>unknown;addSignal:number;canManage:boolean};
 export default function SitesPage({go,selectSite,onChanged,addSignal,canManage}:Props){
  const [rows,setRows]=useState<SiteRow[]|null>(null),[error,setError]=useState(''),[view,setView]=useState<'table'|'map'>(()=>{try{return localStorage.getItem('aeromind.sites.view')==='map'?'map':'table'}catch{return 'table'}});
  const switchView=(v:'table'|'map')=>{setView(v);try{localStorage.setItem('aeromind.sites.view',v)}catch{}};
@@ -139,7 +139,7 @@ export default function SitesPage({go,selectSite,onChanged,addSignal,canManage}:
  useEffect(()=>{load();const t=setInterval(load,30000);return()=>clearInterval(t)},[]);
  const seenSignal=useRef(addSignal);  // the header's Add Tower button: react to new clicks only, not to the count when the page opens
  useEffect(()=>{if(addSignal!==seenSignal.current){seenSignal.current=addSignal;if(canManage)setForm({site:null})}},[addSignal,canManage]);
- const changed=async()=>{await load();onChanged()};
+ const changed=()=>Promise.all([load(),onChanged()]);
  const all=rows||[];
  const regions=useMemo(()=>[...new Set(all.map(s=>s.region).filter(Boolean))].sort(),[rows]),structures=useMemo(()=>[...new Set(all.map(s=>s.tower_type))].sort(),[rows]);
  const counts=useMemo(()=>Object.fromEntries(STATUSES.map(s=>[s.id,all.filter(x=>x.status===s.id).length])),[rows]);
