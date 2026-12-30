@@ -35,7 +35,7 @@ function App(){const location=useLocation(),navigate=useNavigate();const page=lo
  {page==='profile'&&<ProfilePage user={authUser} sites={sites} inspections={inspections} jobs={jobs} go={go} onUserChange={setAuthUser}/>}
  {page==='projects'&&<SitesPage go={go} selectSite={id=>{setSelectedSite(id);setSelectedAsset(null)}} onChanged={load} addSignal={addTower} canManage={canManage}/>}
  {page==='tower'&&<TowerDetailPage site={site} inspections={inspections} assets={filteredAssets} canInspect={canInspect} canManage={canManage} go={go} onCreateInspection={()=>setNewInspection(true)}/>}
- {page==='inspections'&&<InspectionsPage inspections={inspections} sites={sites} site={site} jobs={jobs} go={go} reload={load} selectSite={id=>{setSelectedSite(id);setSelectedAsset(null)}}/>}
+ {page==='inspections'&&<InspectionsPage canManage={canManage} inspections={inspections} sites={sites} site={site} jobs={jobs} go={go} reload={load} selectSite={id=>{setSelectedSite(id);setSelectedAsset(null)}}/>}
  {newInspection&&site&&<InspectionDialog site={site} onClose={()=>setNewInspection(false)} onSaved={async()=>{await load();go('upload')}}/>}
  {page==='activity'&&<ActivityPage sites={sites}/>}
  {page==='upload'&&<UploadPage site={site} inspections={inspections} go={go} onChanged={load}/>}

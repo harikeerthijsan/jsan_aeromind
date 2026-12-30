@@ -4,6 +4,7 @@
 .is-person{display:inline-flex;align-items:center;gap:5px;color:#35536b;font-size:10.5px;font-weight:600}
 .is-person.none{color:#93a1ae;font-weight:500}
 .is-person button{border:0;background:none;padding:3px;color:#7f93a4;display:grid;place-items:center;border-radius:5px;cursor:pointer}.is-person button:hover{background:#eaf2f8;color:#1769aa}
+.insp-lost{margin:0;padding-left:20px;columns:2;font-size:13px;line-height:1.8}
 .insp-form{display:flex;flex-direction:column;gap:12px;padding-top:14px}.insp-form p{margin:0}
 .st-ins-people{display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:#5f7287}.st-ins-people b{color:#35536b;font-weight:600}
 .ann-history{margin:0 0 10px;font-size:10.5px;color:#6b7d8e}.ann-history summary{cursor:pointer}.ann-history ul{margin:6px 0 0;padding-left:16px;line-height:1.6}

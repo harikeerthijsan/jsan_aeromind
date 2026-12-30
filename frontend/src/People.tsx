@@ -1,5 +1,5 @@
 import {useEffect,useState} from 'react';
-import {AlertTriangle,CheckCircle2,CircleDashed,ClipboardCheck,UserRound,X} from 'lucide-react';
+import {AlertTriangle,CheckCircle2,CircleDashed,ClipboardCheck,Trash2,UserRound,X} from 'lucide-react';
 import {Inspection,QcSummary,ReviewEvent,Site,json,request} from './api';
 import {toast} from './toast';
 
@@ -38,6 +38,32 @@ export function TowerHistory({site}:{site:Site}){
   <button className="text-btn" aria-expanded={open} onClick={()=>setOpen(!open)}>{open?'Hide changes':'Show changes'}</button>
   {open&&(error?<small className="ev-error">{error}</small>:!events?<small>Loading…</small>:!events.length?<small>No changes recorded yet. Changes are recorded from now on.</small>
    :<ul className="ev-list">{events.map(e=><li key={e.id}><b>{TOWER[e.action]||e.action}</b> by {e.user_name||NOT_RECORDED} · {onDateTime(e.at)}<Changes event={e}/></li>)}</ul>)}</div>;
+}
+
+type Contents={code:string;empty:boolean;busy:string|null;contents:Record<'photos'|'videos'|'frames'|'point_clouds'|'detections'|'approved_photos'|'approved_boxes'|'models'|'boxes_3d',number>};
+const CONTENTS:[keyof Contents['contents'],string,string][]=[['photos','photo','photos'],['videos','video','videos'],['point_clouds','point cloud','point clouds'],['detections','AI detection','AI detections'],
+ ['approved_photos','QC photo approval','QC photo approvals'],['approved_boxes','approved box','approved boxes'],['models','3D model','3D models'],['boxes_3d','3D box','3D boxes']];
+
+/** Delete an inspection with everything in it. Shows what is lost first; one that is not empty needs its code typed. */
+export function DeleteInspectionDialog({inspection,onClose,onDeleted}:{inspection:{id:number;label:string};onClose:()=>void;onDeleted:()=>unknown}){
+ const [info,setInfo]=useState<Contents|null>(null),[typed,setTyped]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ useEffect(()=>{request<Contents>(`/api/v1/inspections/${inspection.id}/contents`).then(setInfo).catch(e=>setError(String((e as Error).message||e)))},[inspection.id]);
+ useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!busy)onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose,busy]);
+ const ready=!!info&&!info.busy&&!busy&&(info.empty||typed.trim().toUpperCase()===info.code);
+ async function remove(){if(!ready||!info)return;setBusy(true);setError('');
+  try{await request(`/api/v1/inspections/${inspection.id}?confirm=${encodeURIComponent(typed.trim())}`,{method:'DELETE'});toast.success('Inspection deleted',`${info.code} · ${inspection.label}`);onClose();await onDeleted()}
+  catch(e){setError(String((e as Error).message||e));setBusy(false)}}
+ return <div className="st-overlay" onMouseDown={e=>{if(e.target===e.currentTarget&&!busy)onClose()}}><form className="st-modal st-confirm" role="dialog" aria-label="Delete inspection" onSubmit={e=>{e.preventDefault();remove()}}>
+  <div className="st-modal-head"><div className="st-modal-icon danger"><Trash2 size={18}/></div><div><h2>Delete inspection</h2><small>{info?`${info.code} · `:''}{inspection.label}</small></div><button type="button" className="st-icon-btn" onClick={onClose} disabled={busy} aria-label="Close"><X size={18}/></button></div>
+  <div className="st-modal-body insp-form">
+   {!info?!error&&<p>Checking what is in it…</p>:info.busy?<div className="error st-form-error"><AlertTriangle size={16}/>{info.busy}.</div>:info.empty?<p>This inspection is empty. Deleting it cannot be undone.</p>:<>
+    <p>These are deleted for good, from storage and the database:</p>
+    <ul className="insp-lost">{CONTENTS.filter(([k])=>info.contents[k]).map(([k,one,many])=><li key={k}><b>{info.contents[k].toLocaleString()}</b> {info.contents[k]===1?one:many}</li>)}</ul>
+    {info.contents.approved_photos>0&&<p>Approved photos are also what new AI models are trained on.</p>}
+    <label className="st-field"><span>Type {info.code} to confirm. This cannot be undone.</span><input autoFocus value={typed} onChange={e=>setTyped(e.target.value)} placeholder={info.code} autoComplete="off"/></label></>}
+   {error&&<div className="error st-form-error"><AlertTriangle size={16}/>{error}</div>}</div>
+  <div className="st-modal-foot"><button type="button" className="btn outline" onClick={onClose} disabled={busy}>Cancel</button><button type="submit" className="btn primary st-danger" disabled={!ready}>{busy?'Deleting…':'Delete inspection'}</button></div>
+ </form></div>;
 }
 
 /** Create an inspection, or (with `inspection`) set who inspected the tower on site. */

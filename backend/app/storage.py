@@ -21,7 +21,7 @@ build in progress) are never trimmed. STORAGE_MODE=cache (default) keeps local c
 """
 from __future__ import annotations
 
-import io, os, threading, time, uuid
+import io, os, shutil, threading, time, uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -141,6 +141,19 @@ def delete(path):
     if enabled() and (key := key_for(path)):
         try: client().delete_object(Bucket=BUCKET, Key=key)
         except Exception: pass
+
+def delete_tree(folder) -> int:
+    """Delete a folder: the local copy and every object this installation stored under it. Returns the number that could
+    not be deleted. Only folders inside a registered data folder, never such a folder itself."""
+    folder = Path(folder).resolve()
+    if not any(root in folder.parents for root in _roots.values()): raise ValueError(f'Not inside a data folder: {folder}')
+    shutil.rmtree(folder, ignore_errors=True)
+    if not enabled(): return int(folder.exists())
+    def drop(key):
+        try: client().delete_object(Bucket=BUCKET, Key=key); return 0
+        except Exception: return 1
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool: return sum(pool.map(drop, [k for k, _ in _keys(key_for(folder))]))
 
 def copy(src_path, dst_path) -> bool:
     """Server-side copy inside the bucket (no download); False when the source does not exist."""

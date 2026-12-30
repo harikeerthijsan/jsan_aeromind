@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,Archive,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
-import {Inspection,Site,request,json} from './api';import {InspectionDialog,NOT_RECORDED,QcBadge,QcBy,TowerHistory,names} from './People';import {toast} from './toast';
+import {Inspection,Site,request,json} from './api';import {DeleteInspectionDialog,InspectionDialog,NOT_RECORDED,QcBadge,QcBy,TowerHistory,names} from './People';import {toast} from './toast';
 import {LocationPicker,SitesMap} from './SiteMap';
 import './sites.css';
 
@@ -80,10 +80,10 @@ function Progress({done,total}:{done:number;total:number}){const pct=total?Math.
  return <div className="st-progress" title={`${done} of ${total} images approved in QC`}><div><i style={{width:pct+'%'}}/></div><small>{total?`${done}/${total}`:'—'}</small></div>}
 
 function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>Promise<unknown>;canManage:boolean}){
- const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[adding,setAdding]=useState(false);
+ const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[adding,setAdding]=useState(false),[deleting,setDeleting]=useState<InspectionRow|null>(null);
  const load=()=>request<InspectionRow[]>(`/api/v1/sites/${site.id}/inspections-summary`).then(setRows).catch(e=>setError(errText(e)));
- useEffect(()=>{setRows(null);setError('');setAdding(false);load()},[site.id]);
- useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!adding)onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose,adding]);
+ useEffect(()=>{setRows(null);setError('');setAdding(false);setDeleting(null);load()},[site.id]);
+ useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape'&&!adding&&!deleting)onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose,adding,deleting]);
  const open=(page:string)=>{select(site.id);go(page)};
  const s=site.stats,archived=site.status==='archived';
  const maps=site.latitude!=null&&site.longitude!=null?`https://www.openstreetmap.org/?mlat=${site.latitude}&mlon=${site.longitude}#map=17/${site.latitude}/${site.longitude}`:null;
@@ -96,6 +96,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
    {canManage&&<button className="btn outline" onClick={onEdit}><Edit3 size={14}/>Edit</button>}
   </div>
   {adding&&<InspectionDialog site={site} onClose={()=>setAdding(false)} onSaved={async()=>{await reload();open('upload')}}/>}
+  {deleting&&<DeleteInspectionDialog inspection={deleting} onClose={()=>setDeleting(null)} onDeleted={()=>Promise.all([load(),reload()])}/>}
   <div className="st-drawer-body">
    <div className="st-kpis"><div><strong>{s.inspections}</strong><small>Inspections</small></div><div><strong>{s.photos}</strong><small>Photos{s.videos?` · ${s.videos} video`:''}</small></div><div><strong>{s.models}</strong><small>3D models</small></div><div className={s.items_with_defects?'warn':''}><strong>{s.items_with_defects}</strong><small>With defects</small></div></div>
    <div className="st-details">
@@ -118,7 +119,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
      {r.qc&&<div><QcBadge qc={r.qc}/><QcBy qc={r.qc}/></div>}
      <div className="st-ins-people"><span>Inspected by <b>{r.inspected_by||NOT_RECORDED}</b></span><span>Created by <b>{r.created_by||NOT_RECORDED}</b></span>{!!r.uploads?.length&&<span>Files uploaded by <b>{names(r.uploads)}</b></span>}</div>
      {r.latest_job&&['queued','running','failed'].includes(r.latest_job.status)&&<small className={'st-job '+r.latest_job.status}>{r.latest_job.kind==='reconstruction'?'3D build':'Detection'} {r.latest_job.status}{r.latest_job.status==='running'?` · ${r.latest_job.progress}%`:''}</small>}
-     <div className="st-ins-links"><button className="text-btn" onClick={()=>open('detection')}>Detections</button><button className="text-btn" onClick={()=>open('review')}><ClipboardCheck size={12}/>QC review</button><button className="text-btn" onClick={()=>open('reconstruction')}><Box size={12}/>3D</button><button className="text-btn" onClick={()=>open('assets')}>Inventory <ArrowRight size={12}/></button></div>
+     <div className="st-ins-links"><button className="text-btn" onClick={()=>open('detection')}>Detections</button><button className="text-btn" onClick={()=>open('review')}><ClipboardCheck size={12}/>QC review</button><button className="text-btn" onClick={()=>open('reconstruction')}><Box size={12}/>3D</button><button className="text-btn" onClick={()=>open('assets')}>Inventory <ArrowRight size={12}/></button>{canManage&&<button className="text-btn st-del" onClick={()=>setDeleting(r)}><Trash2 size={12}/>Delete</button>}</div>
     </div>)}</div>}
   </div>
   {canManage&&<div className="st-drawer-foot">

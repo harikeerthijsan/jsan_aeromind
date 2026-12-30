@@ -68,7 +68,8 @@
 .st-field.bad input{border-color:#c6463b}
 .st-field small{color:#c6463b;font-weight:500;font-size:10.5px}
 .st-form-error{margin:14px 0 0}
-.btn.st-danger{background:#c6463b;border-color:#c6463b}
+.btn.primary.st-danger{background:#c6463b;border-color:#c6463b}.btn.primary.st-danger:hover{background:#ab382e;border-color:#ab382e}
+.text-btn.st-del{color:#c6463b;margin-left:auto}
 .btn.st-danger-outline{color:#c6463b}
 
 .st-drawer-overlay{justify-content:flex-end;padding:0;background:#0f1f3140}

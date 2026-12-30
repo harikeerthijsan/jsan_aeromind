@@ -3081,3 +3081,86 @@ def test_stratified_split_and_rare_class_balancing():
     assert any('fence: only 1 image' in w for w in report['warnings'])
     none=training.plan(items,training.clean_params({'balance':'none','split_method':'random'}),['a','b','c','d'])[2]
     assert none['totals']['train']==none['totals']['train_balanced']==80
+
+def test_delete_inspection_removes_everything_and_keeps_the_record(monkeypatch):
+    from app import main, gpu, reconstruct
+    from app.database import SessionLocal
+    from app.models import Inspection, Media, Job, Model3D, Detection, ImageReview, Annotation, RegistrationCandidate, StructureFit, Structure, CadScene, PointCloudFile, WorkerTask, TrainingRun, ChunkedUpload, ReviewEvent
+    monkeypatch.setenv('AUTH_DISABLED', 'false')
+    with TestClient(app) as c:
+        def login(role):
+            t = c.post('/api/v1/auth/login', json={'email': f'{role}@aeromind.local', 'password': 'AeroMind@123'}).json()['token']; c.cookies.clear(); return {'Authorization': 'Bearer ' + t}
+        boss, insp = login('manager'), login('inspector')
+        s = c.post('/api/v1/sites', headers=boss, json={'code': 'DEL-1', 'name': 'Delete test'}).json()['id']
+        new = lambda n: c.post('/api/v1/inspections', headers=boss, json={'site_id': s, 'label': n}).json()['id']
+        photo = lambda i, n: c.post(f'/api/v1/inspections/{i}/media', headers=insp, files={'file': (n, b'\xff\xd8\xff\xd9', 'image/jpeg')}).json()
+        full, keep, empty = new('Full one'), new('Kept one'), new('Empty one')
+        body = {'workflow': 'manual_qc', 'image_width': 900, 'image_height': 900, 'boxes': [{'class_name': 'bolts', 'x1': 5, 'y1': 5, 'x2': 60, 'y2': 60}]}
+        a, k = photo(full, 'a.jpg'), photo(keep, 'k.jpg')
+        for m in (a, k): assert c.put(f"/api/v1/media/{m['id']}/annotations", headers=insp, json=body).status_code == 200
+        with SessionLocal() as db:
+            def build(i, m, st):
+                j = Job(inspection_id=i, kind='reconstruction', status='completed'); db.add(j); db.flush()
+                m3 = Model3D(inspection_id=i, job_id=j.id, status='completed', dense=True); db.add(m3); db.flush()
+                db.add_all([Detection(job_id=j.id, inspection_id=i, media_id=m, frame_index=0, image_width=9, image_height=9, model_name='t', class_id=0, class_name='rru', confidence=.5, x1=0, y1=0, x2=5, y2=5),
+                            RegistrationCandidate(model_id=m3.id, inspection_id=i, site_id=s, class_name='rru', x=0, y=0, z=0, confidence=.5, evidence_count=1, media_count=1, point_count=1, spread=0),
+                            CadScene(model_id=m3.id, version='1'), PointCloudFile(inspection_id=i, filename='c.las', storage_key=f'old/{i}.las', file_format='las', sha256='x'),
+                            *(StructureFit(structure_id=x, model_id=m3.id, inspection_id=i, fitter_version='1', status='ok') for x in st)])
+                return j.id, m3.id
+            shared, lone = (Structure(site_id=s, label=n, easting=0, northing=0) for n in 'AB'); db.add_all([shared, lone]); db.flush(); shared, lone = shared.id, lone.id
+            j1, m1 = build(full, a['id'], [shared, lone]); j2, m2 = build(keep, k['id'], [shared])
+            db.add(Media(inspection_id=full, parent_media_id=a['id'], filename='f.jpg', storage_key='old/f.jpg', content_type='image/jpeg', size_bytes=1, sha256='y')); db.commit()
+        files = {i: main.ROOT / m['storage_key'] for i, m in ((full, a), (keep, k))}; assert all(f.is_file() for f in files.values())
+        recon = [reconstruct.RECON_DIR / f'{i}_{j}' for i, j in ((full, j1), (keep, j2))]
+        for r in recon: r.mkdir(parents=True, exist_ok=True); (r / 'sparse.ply').write_bytes(b'x')
+        url = f'/api/v1/inspections/{full}'; code = main.inspection_code(full)
+        info = c.get(url + '/contents', headers=insp).json(); assert (info['code'], info['empty'], info['busy']) == (code, False, None)
+        assert {n: v for n, v in info['contents'].items() if v} == {'photos': 1, 'frames': 1, 'point_clouds': 1, 'detections': 1, 'approved_photos': 1, 'approved_boxes': 1, 'models': 1, 'boxes_3d': 1}
+        assert c.delete(url + f'?confirm={code}', headers=insp).status_code == 403  # managers and admins only
+        for wrong in ('', '?confirm=' + main.inspection_code(keep)): assert c.delete(url + wrong, headers=boss).status_code == 409
+        # never while something is working on it
+        def blocked(row, word):
+            with SessionLocal() as db: db.add(row); db.commit(); key = row.id
+            r = c.delete(url + f'?confirm={code}', headers=boss); assert r.status_code == 409 and word in r.json()['detail'], r.text
+            assert word in c.get(url + '/contents', headers=boss).json()['busy']
+            with SessionLocal() as db: db.delete(db.get(type(row), key)); db.commit()
+        blocked(Job(inspection_id=full, kind='detection', status='running'), 'AI detection')
+        blocked(WorkerTask(kind='fit_structures', lane='long', payload={'model_id': m1}), 'GPU worker')
+        blocked(TrainingRun(name='del-test', source_model='x', inspection_ids=[full], params={}, class_names=[], epochs=1, status='running'), 'training')
+        blocked(ChunkedUpload(id='del', inspection_id=full, kind='media', name='v.mp4', ext='.mp4', key='old/v.mp4', size=1, parts=1, part_size=1), 'upload')
+        with SessionLocal() as db: db.add(Job(inspection_id=full, kind='detection', status='awaiting_worker')); db.commit()  # this one never starts
+        assert files[full].is_file()
+        assert c.delete(url + f'?confirm={code.lower()}', headers=boss).json()['deleted'] == code
+        assert c.get(url + '/contents', headers=boss).status_code == 404 and c.delete(url, headers=boss).status_code == 404
+        with SessionLocal() as db:
+            for model in (Media, Job, Model3D, Detection, ImageReview, Annotation, RegistrationCandidate, StructureFit, PointCloudFile):
+                assert not db.query(model).filter_by(inspection_id=full).count(), model
+                assert db.query(model).filter_by(inspection_id=keep).count() == 1, model  # the other inspection is untouched
+            assert not db.query(CadScene).filter_by(model_id=m1).count() and db.query(CadScene).filter_by(model_id=m2).count() == 1
+            assert db.get(Structure, shared) and not db.get(Structure, lone)
+            assert not db.query(ReviewEvent).filter_by(inspection_id=full).count()  # SQLite can give the id to a later inspection
+        assert not files[full].exists() and files[keep].is_file() and not recon[0].exists() and (recon[1] / 'sparse.ply').is_file()
+        assert [i['id'] for i in c.get('/api/v1/workspace', headers=boss).json()['inspections'] if i['site_id'] == s] in ([keep, empty], [empty, keep])
+        # the record stays: who deleted it, and what people did in it
+        f = c.get('/api/v1/activity', headers=boss, params={'site_id': s}).json()['events']
+        assert (f[0]['kind'], f[0]['action'], f[0]['label'], f[0]['user_name']) == ('inspection', 'deleted', 'Full one', 'Operations Manager')
+        assert '1 photo, 1 point cloud, 1 detection, 1 photo approval, 1 approved box, 1 3D model, 1 3D box' == f[0]['detail']
+        assert any(e['kind'] == 'photo' and e['target_id'] == -a['id'] and e['inspection_label'] == 'Full one' for e in f)
+        assert c.delete(f'/api/v1/inspections/{empty}', headers=boss).status_code == 200  # an empty one needs no code
+        assert c.get('/api/v1/activity', headers=boss, params={'site_id': s}).json()['events'][0]['detail'] == 'It was empty'
+
+def test_delete_tree_stays_inside_the_data_folders(monkeypatch, tmp_path):
+    from app import storage
+    calls = []
+    class S3:
+        def get_paginator(self, _): return self
+        def paginate(self, Bucket, Prefix): calls.append(Prefix); return [{'Contents': [{'Key': Prefix + n, 'Size': 1} for n in 'ab']}]
+        def delete_object(self, Bucket, Key):
+            if Key.endswith('b'): raise RuntimeError('down')
+            calls.append(Key)
+    monkeypatch.setattr(storage, '_roots', {'uploads': tmp_path.resolve()}); monkeypatch.setattr(storage, 'enabled', lambda: True); monkeypatch.setattr(storage, 'client', lambda: S3()); monkeypatch.setattr(storage, 'PREFIX', 'dev/')
+    (tmp_path / 'INS-1').mkdir(); (tmp_path / 'INS-1' / 'x').write_text('x'); (tmp_path / 'INS-10').mkdir()
+    assert storage.delete_tree(tmp_path / 'INS-1') == 1 and calls == ['dev/uploads/INS-1/', 'dev/uploads/INS-1/a']  # not INS-10; one could not be deleted
+    assert not (tmp_path / 'INS-1').exists() and (tmp_path / 'INS-10').is_dir()
+    for bad in (tmp_path, tmp_path.parent, tmp_path / 'INS-10' / '..'):
+        with pytest.raises(ValueError): storage.delete_tree(bad)

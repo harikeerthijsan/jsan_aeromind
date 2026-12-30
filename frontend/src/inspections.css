@@ -7,3 +7,4 @@
 
 /* Slightly larger type for comfortable scanning without loosening the compact layout. */
 .is-summary small{font-size:10px}.is-panel-head h2{font-size:16px}.is-panel-head p{font-size:10px}.is-panel-head>span{font-size:9px}.is-toolbar input,.is-toolbar select{font-size:11px}.is-table th{font-size:9px}.is-inspection b{font-size:11.5px}.is-inspection small{font-size:9px}.is-site{font-size:11px}.is-table td>small{font-size:9px}.is-date{font-size:10px}.is-status{font-size:9px}.is-actions button{font-size:9px}.is-empty b{font-size:12px}.is-empty span,.is-empty button{font-size:9px}
+.is-actions button.is-delete{width:30px;padding:0;display:grid;place-items:center;color:#c6463b}.is-actions button.is-delete:hover{border-color:#e0a49e;background:#fdf3f2;color:#c6463b}

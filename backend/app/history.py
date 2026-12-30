@@ -39,6 +39,13 @@ def forget_target(db, kind, ids):
     db.execute(update(ReviewEvent).where(ReviewEvent.kind == kind, ReviewEvent.target_id.in_(list(ids))).values(target_id=-ReviewEvent.target_id)
                .execution_options(synchronize_session=False))
 
+def forget_inspection(db, inspection_id):
+    """The same for everything done in a deleted inspection: its events stay on the Activity page. Defects, assets and
+    structures belong to the tower and live on, so those keep their ids."""
+    mine = update(ReviewEvent).where(ReviewEvent.inspection_id == inspection_id).execution_options(synchronize_session=False)
+    db.execute(mine.where(ReviewEvent.target_id > 0, ReviewEvent.kind.not_in(['defect', 'asset', 'structure', 'tower', 'training'])).values(target_id=-ReviewEvent.target_id))
+    db.execute(mine.values(inspection_id=-inspection_id))
+
 def _show(v):
     if v is None or v == '': return 'empty'
     s = f'{v:g}' if isinstance(v, float) and abs(v) >= 1e-4 and v == round(v, 4) else str(v).replace('_', ' ')

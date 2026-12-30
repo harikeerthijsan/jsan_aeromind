@@ -16,14 +16,14 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
-from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, ReviewEvent, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, now
+from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, ReviewEvent, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, WorkerTask, now
 from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training, procs
 from . import classes as fixed_classes  # the fixed class list (class ids)
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
 from . import auth
 from . import pointcloud as pointcloud_mod
 from . import photoview
-from .history import who, log_event, sign_review, previous, forget_target, row_changes, box_changes, file_list, SITE_FIELDS
+from .history import who, log_event, sign_review, previous, forget_target, forget_inspection, row_changes, box_changes, file_list, SITE_FIELDS
 MAX_SIZE = int(os.getenv('MAX_UPLOAD_BYTES', str(500 * 1024 * 1024)))
 ALLOWED = {'image/jpeg':'.jpg','image/png':'.png','image/tiff':'.tif','video/mp4':'.mp4','video/quicktime':'.mov'}  # stored extension comes from the checked type, never the client's filename
 WORKFLOWS = {'ai_detection','manual_qc'}
@@ -341,6 +341,8 @@ def activity(user_id:int|None=None,site_id:int|None=None,kinds:str='',since:dt.d
     rows=db.scalars(q.order_by(ReviewEvent.id.desc()).limit(ACTIVITY_PAGE+1)).all();more=len(rows)>ACTIVITY_PAGE;rows=rows[:ACTIVITY_PAGE]
     sites=dict(db.execute(select(Site.id,Site.code).where(Site.id.in_({e.site_id for e in rows if e.site_id}))).all())
     labels=dict(db.execute(select(Inspection.id,Inspection.label).where(Inspection.id.in_({e.inspection_id for e in rows if e.inspection_id}))).all())
+    if gone:={e.inspection_id for e in rows if (e.inspection_id or 0)<0}:  # deleted inspections: the name is in the event of the deletion
+        labels|=dict(db.execute(select(ReviewEvent.inspection_id,ReviewEvent.label).where(ReviewEvent.kind=='inspection',ReviewEvent.action=='deleted',ReviewEvent.inspection_id.in_(gone)).order_by(ReviewEvent.id)).all())
     people={i:n for i,n in db.execute(select(ReviewEvent.user_id,ReviewEvent.user_name).where(ReviewEvent.id.in_(select(func.max(ReviewEvent.id)).where(ReviewEvent.user_id.is_not(None)).group_by(ReviewEvent.user_id))))}
     return fast_json({'events':[to_dict(e)|{'site_code':sites.get(e.site_id),'inspection_label':labels.get(e.inspection_id)} for e in rows],'more':more,
                       'people':sorted(({'id':i,'name':n} for i,n in people.items()),key=lambda p:p['name'].lower())})
@@ -874,7 +876,7 @@ def purge_media(db,items,event):
     the build named its photos by position, so their boxes need the model rebuilt first."""
     ids=[x.id for x in items];removed={'files':0,'detections':0,'reviews':0,'approved_boxes':0,'models_affected':0}
     det_ids=set(db.scalars(select(Detection.id).where(Detection.media_id.in_(ids))).all())
-    for model,key in ((Detection,'detections'),(ImageReview,'reviews'),(Annotation,'approved_boxes')):
+    for model,key in ((Annotation,'approved_boxes'),(ImageReview,'reviews'),(Detection,'detections')):  # what refers to a row goes before it (Postgres checks)
         removed[key]=db.execute(delete(model).where(model.media_id.in_(ids))).rowcount or 0
     forget_target(db,'photo',ids)
     inspections={x.inspection_id for x in items}
@@ -906,6 +908,78 @@ def delete_media_files(inspection_id:int,data:MediaDeleteIn,request:Request,db:S
         raise HTTPException(403,'Some of these files already have detections or reviews: deleting them needs the manager role')
     event=log_event(db,request,'files',inspection_id,'deleted',f'{len(top)} file{"s" if len(top)!=1 else ""}',inspection_id=inspection_id,changes=file_list([m.filename for m in top]))
     return {'deleted':len(top),'frames':len(items)-len(top),**purge_media(db,items,event)}
+# ---------- deleting a whole inspection ----------
+def inspection_code(i):return f'INS-{i:04d}'
+def _inspection_contents(db,i):
+    n=lambda model,*w:db.scalar(select(func.count()).select_from(model).where(model.inspection_id==i,*w)) or 0
+    top=Media.parent_media_id.is_(None)
+    return {'photos':n(Media,top,Media.content_type.like('image/%')),'videos':n(Media,top,Media.content_type.like('video/%')),'frames':n(Media,Media.parent_media_id.is_not(None)),
+            'point_clouds':n(PointCloudFile),'detections':n(Detection),'approved_photos':n(ImageReview,ImageReview.status=='approved'),'approved_boxes':n(Annotation),
+            'models':n(Model3D,Model3D.status=='completed'),'boxes_3d':n(RegistrationCandidate)}
+def _inspection_busy(db,i):
+    """Why the inspection cannot be deleted right now, or None. Jobs that only wait for a worker never start by themselves."""
+    if job:=db.scalar(select(Job).where(Job.inspection_id==i,Job.status.in_(['queued','running'])).limit(1)):
+        return f"{'A 3D build' if job.kind=='reconstruction' else 'AI detection'} is {job.status} for this inspection: wait until it has finished"
+    of={'job_id':select(Job.id).where(Job.inspection_id==i),'model_id':select(Model3D.id).where(Model3D.inspection_id==i),'file_id':select(PointCloudFile.id).where(PointCloudFile.inspection_id==i),
+        'media_id':select(Media.id).where(Media.inspection_id==i)}
+    tasks=db.scalars(select(WorkerTask.payload).where(WorkerTask.status.in_(['queued','running']))).all()
+    if any(isinstance(p,dict) and p.get(k) is not None and db.scalar(q.where(q.selected_columns[0]==p[k])) for p in tasks for k,q in of.items()):
+        return 'The GPU worker is still working on this inspection: wait until it has finished'
+    if any(i in (ids or []) for ids in db.scalars(select(TrainingRun.inspection_ids).where(TrainingRun.status.in_(TRAIN_ACTIVE)))):
+        return 'A training run is using the photos of this inspection: wait until it has finished'
+    if db.scalar(select(ChunkedUpload.id).where(ChunkedUpload.inspection_id==i,ChunkedUpload.started_at>now()-dt.timedelta(hours=1)).limit(1)):
+        return 'A file is being uploaded to this inspection: wait until the upload has finished, or cancel it'
+@app.get('/api/v1/inspections/{inspection_id}/contents')
+def inspection_contents(inspection_id:int,db:Session=Depends(get_db)):
+    """What deleting this inspection would remove, and why it cannot be deleted right now (busy)."""
+    if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
+    c=_inspection_contents(db,inspection_id);return {'code':inspection_code(inspection_id),'contents':c,'empty':not any(c.values()),'busy':_inspection_busy(db,inspection_id)}
+def _remove_inspection_files(i,keys,media_ids,job_ids):
+    """The stored files of a deleted inspection (after the database commit: a failed delete there must not cost files)."""
+    left=0;roots=set()
+    for k in keys:
+        p=PurePosixPath(k).parts
+        if len(p)>4 and p[0]=='sites' and p[2]=='inspections' and p[3]==f'INS-{i:06d}':roots.add('/'.join(p[:4]))
+    for folder in [*(ROOT/r for r in sorted(roots)),*(reconstruct.RECON_DIR/f'{i}_{j}' for j in job_ids)]:
+        try:left+=storage.delete_tree(folder)
+        except Exception as e:left+=1;print(f'[delete] inspection {i}: {folder.name}: {e}',flush=True)
+    for k in keys:  # files stored before every inspection had its own folder
+        if not any(k.startswith(r+'/') for r in roots):path=ROOT/k;path.unlink(missing_ok=True);storage.delete(path);yolo_labels.delete_label(path)
+    with ThreadPoolExecutor(8) as pool:list(pool.map(_drop_thumbs,media_ids))
+    if left:print(f'[delete] inspection {i}: {left} stored file(s) could not be deleted',flush=True)
+@app.delete('/api/v1/inspections/{inspection_id}')
+def delete_inspection(inspection_id:int,request:Request,background:BackgroundTasks,confirm:str='',db:Session=Depends(get_db)):
+    """Delete an inspection with its files, detections, approvals and 3D models, for good (managers and admins). One that
+    is not empty needs confirm=INS-0012, its code. What people did in it stays on the Activity page."""
+    i=inspection_id;x=db.scalar(select(Inspection).where(Inspection.id==i).with_for_update())
+    if not x:raise HTTPException(404,'Inspection not found')
+    if why:=_inspection_busy(db,i):raise HTTPException(409,why)
+    c=_inspection_contents(db,i)
+    if any(c.values()) and confirm.strip().upper()!=inspection_code(i):raise HTTPException(409,f'This inspection is not empty: confirm with its code {inspection_code(i)}')
+    media=db.execute(select(Media.id,Media.storage_key).where(Media.inspection_id==i)).all();clouds=db.execute(select(PointCloudFile.storage_key,PointCloudFile.copc_key).where(PointCloudFile.inspection_id==i)).all()
+    keys=list({*(k for _,k in media),*(k for r in clouds for k in r if k)});job_ids=list(db.scalars(select(Job.id).where(Job.inspection_id==i)))
+    stale=db.scalars(select(ChunkedUpload).where(ChunkedUpload.inspection_id==i)).all();aborted=[]
+    for s in stale:
+        db.expunge(s)
+        if _chunked_claim(db,s.id):aborted.append(s)
+    structures=set(db.scalars(select(StructureFit.structure_id).where(StructureFit.inspection_id==i)))
+    models=select(Model3D.id).where(Model3D.inspection_id==i);gone=lambda model,*w:db.execute(delete(model).where(*(w or (model.inspection_id==i,))).execution_options(synchronize_session=False))
+    gone(CadScene,CadScene.model_id.in_(models))
+    for model in (Annotation,ImageReview,RegistrationCandidate,StructureFit,Detection,Model3D,PointCloudFile):gone(model)  # what refers to a row goes before it
+    if lone:=structures-set(db.scalars(select(StructureFit.structure_id).where(StructureFit.structure_id.in_(structures)))):  # measured in this inspection only
+        forget_target(db,'structure',lone);gone(Structure,Structure.id.in_(lone))
+    gone(Media,Media.inspection_id==i,Media.parent_media_id.is_not(None));gone(Media);gone(Job)
+    forget_inspection(db,i)
+    words=(('photos','photo','photos'),('videos','video','videos'),('point_clouds','point cloud','point clouds'),('detections','detection','detections'),('approved_photos','photo approval','photo approvals'),
+           ('approved_boxes','approved box','approved boxes'),('models','3D model','3D models'),('boxes_3d','3D box','3D boxes'))
+    log_event(db,request,'inspection',-i,'deleted',', '.join(f'{c[k]:,} {one if c[k]==1 else many}' for k,one,many in words if c[k]) or 'It was empty',
+              inspection_id=-i,site_id=x.site_id,label=x.label)
+    db.delete(x)
+    try:db.commit()
+    except IntegrityError:db.rollback();raise HTTPException(409,'Something was added to this inspection just now: try again')
+    for s in aborted:_abort_chunked(s)
+    background.add_task(_remove_inspection_files,i,keys,[m for m,_ in media],job_ids)
+    return {'deleted':inspection_code(i),**c}
 def start_run(db,request,job,name,detail=''):
     """Add a job with the name of the person who started it."""
     job.started_by_id,job.started_by=who(request);db.add(job);db.flush();log_event(db,request,'run',job.id,'started',detail,inspection_id=job.inspection_id,label=name)
