@@ -9,6 +9,8 @@ foreach ($line in Get-Content worker.env) {
 }
 $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path $python)) { $python = 'python' }
+# A stopped launcher leaves its worker running: end it so a restart never runs two workers
+Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object { $_.CommandLine -match '-m app\.worker' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 while ($true) {   # restart after a crash or a lost connection
     & $python -m app.worker
     if ($LASTEXITCODE -eq 0) { break }
