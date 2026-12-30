@@ -113,7 +113,7 @@ export default function TrainingPage({canManage}:{canManage:boolean}){
   {error&&<div className="error"><AlertTriangle size={18}/>{error}<button onClick={()=>setError('')}>Dismiss</button></div>}
   {note&&<div className="tr-note"><CheckCircle2 size={16}/>{note}</div>}
   <section className="tr-machine">
-   <span className={'tr-dot '+(ready?'ok':'bad')}/><div><b>Training machine</b><small>{machine?.status==='worker_offline'?'GPU worker offline: start backend/run-worker.ps1 on the GPU PC':machine?.status==='ready'?(machine.gpu?`GPU: ${machine.gpu}`:'No CUDA GPU found: training runs on the CPU (very slow)'):`Not ready: ${machine?.status}${machine?.error?' · '+machine.error:''} (pip install -r requirements-ml.txt)`}</small></div>
+   <span className={'tr-dot '+(ready?'ok':'bad')}/><div><b>Training machine</b><small>{machine?.status==='worker_offline'?'GPU worker offline: start backend/run-worker.ps1 on the GPU PC':machine?.status==='worker_outdated'?'GPU worker connected, but its version is too old for training: run git pull on the GPU PC, then restart backend/run-worker.ps1':machine?.status==='ready'?(machine.gpu?`GPU: ${machine.gpu}`:'No CUDA GPU found: training runs on the CPU (very slow)'):`Not ready: ${machine?.status}${machine?.error?' · '+machine.error:''} (pip install -r requirements-ml.txt)`}</small></div>
    <div><small>Runs are saved in</small><code>{machine?.train_dir||'—'}/runs/&lt;name&gt;</code></div>
    <div><small>Detection models folder</small><code>{machine?.models_dir||'—'}</code></div>
    <button className="btn outline" onClick={()=>{loadOptions();loadRuns()}}><RefreshCw size={14}/>Refresh</button>

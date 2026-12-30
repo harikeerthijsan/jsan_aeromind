@@ -1293,6 +1293,16 @@ def test_activity_shows_changes_deletions_and_runs(monkeypatch):
         gone = c.post('/api/v1/sites', headers=boss, json={'code': 'ACT-2', 'name': 'Short lived'}).json()['id']; c.delete(f'/api/v1/sites/{gone}', headers=boss)
         assert (feed()[0]['action'], feed()[0]['label']) == ('deleted', 'ACT-2 · Short lived')
 
+def test_training_tells_an_outdated_worker_from_an_offline_one(monkeypatch):
+    from app import gpu, main
+    monkeypatch.setattr(gpu, 'REMOTE', True); state = {}
+    monkeypatch.setattr(gpu, 'worker', lambda: state.get('w'))
+    status = lambda: main.training_info()['status']
+    assert status() == 'worker_offline'
+    state['w'] = {'online': True, 'info': {'detector': {'status': 'ready'}}}; assert status() == 'worker_outdated'
+    state['w']['online'] = False; assert status() == 'worker_offline'
+    state['w'] = {'online': True, 'info': {'training': {'status': 'ready'}}}; assert status() == 'ready'
+
 def test_web_app_files_are_cached_by_name(tmp_path):
     """Hashed files are cached for good; the page itself never; a file of an earlier deployment is a 404, not index.html."""
     import os, subprocess, sys

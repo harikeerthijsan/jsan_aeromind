@@ -1907,7 +1907,10 @@ def assets_csv(db:Session=Depends(get_db)):
 TRAIN_ACTIVE=('queued','running','cancelling')
 def training_info():
     """Training capabilities of whoever trains: this process, or the remote GPU worker."""
-    if gpu.REMOTE:return gpu.info('training',{'status':'worker_offline','sources':[],'gpu':None})
+    if gpu.REMOTE:
+        w=gpu.worker();none={'sources':[],'gpu':None}
+        if not w or not w['online']:return {'status':'worker_offline',**none}
+        return w['info'].get('training') or {'status':'worker_outdated',**none}  # connected, but its code is from before model training
     return training.info()
 def approved_images(db,inspection_ids=None,tower_type=None):
     """[(review, media, inspection)] of every QC-approved image (video frames included), optionally limited."""
@@ -1965,6 +1968,7 @@ def start_training(data:TrainingIn,request:Request,background:BackgroundTasks,db
     except ValueError as e:raise HTTPException(422,str(e))
     machine=training_info()
     if machine.get('status')=='worker_offline':raise HTTPException(503,'The GPU worker is offline: start backend/run-worker.ps1 on the GPU machine')
+    if machine.get('status')=='worker_outdated':raise HTTPException(503,'The GPU worker is connected but runs an older version without model training: update the code on the GPU machine (git pull) and restart backend/run-worker.ps1')
     if machine.get('status')!='ready':raise HTTPException(503,f"Training is not available on the training machine: {machine.get('status')} (pip install -r requirements-ml.txt)")
     if db.scalar(select(func.count()).select_from(TrainingRun).where(TrainingRun.status.in_(TRAIN_ACTIVE))):raise HTTPException(409,'A training run is already in progress: wait for it or stop it first')
     rows=approved_images(db,data.inspection_ids or None,data.tower_type)
