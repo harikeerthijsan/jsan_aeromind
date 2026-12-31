@@ -1,6 +1,6 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
-import {AlertTriangle,Archive,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
-import {Inspection,Site,request,json} from './api';import {DeleteInspectionDialog,InspectionDialog,NOT_RECORDED,QcBadge,QcBy,TowerHistory,names} from './People';import {toast} from './toast';
+import {AlertTriangle,Archive,Camera,CheckCircle2,ArchiveRestore,ArrowRight,Box,Calendar,ClipboardCheck,Edit3,ExternalLink,Image as ImageIcon,Layers,List,Map as MapIcon,MapPin,Plus,RadioTower,ScanEye,Search,ShieldAlert,Trash2,UploadCloud,Video,X} from 'lucide-react';
+import {Inspection,Site,request,json,sitePhoto} from './api';import {DeleteInspectionDialog,InspectionDialog,NOT_RECORDED,QcBadge,QcBy,TowerHistory,names} from './People';import {toast} from './toast';
 import {LocationPicker,SitesMap} from './SiteMap';
 import './sites.css';
 
@@ -35,14 +35,42 @@ const payload=(f:Form,edit:boolean)=>{const n=(v:string)=>v.trim()===''?null:Num
  return {code:f.code.trim(),name:f.name.trim(),region:f.region.trim()||'Unknown',operator:f.operator.trim()||null,tower_type:f.tower_type,height_m:n(f.height_m),
   latitude:n(f.latitude),longitude:n(f.longitude),address:f.address.trim()||null,notes:f.notes.trim()||null,...(edit?{status:f.status}:{})}};
 
+type PhotoPlace={latitude:number;longitude:number;camera:string|null;taken_at:string|null;pin_max_m:number;nearby:{code:string;distance_m:number}[]};
+const metres=(a:number,b:number,c:number,d:number)=>{const r=Math.PI/180,h=Math.sin((c-a)*r/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin((d-b)*r/2)**2;return 12756274*Math.asin(Math.min(1,Math.sqrt(h)))};
+
+/** The drone photo that places the tower: read and checked by the server as soon as it is chosen. */
+function PhotoStep({site,file,place,reading,error,onFile}:{site:Site|null;file:File|null;place:PhotoPlace|null;reading:boolean;error:string;onFile:(f:File|undefined)=>void}){
+ const input=useRef<HTMLInputElement>(null),[drag,setDrag]=useState(false),[url,setUrl]=useState('');
+ useEffect(()=>{if(!file){setUrl('');return}const u=URL.createObjectURL(file);setUrl(u);return()=>URL.revokeObjectURL(u)},[file]);
+ const picture=url||(site?sitePhoto(site):'');
+ return <div className={'st-photo'+(drag?' drag':'')+(error?' bad':place?' ok':'')} onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)} onDrop={e=>{e.preventDefault();setDrag(false);onFile(e.dataTransfer.files[0])}}>
+  <input ref={input} type="file" accept="image/jpeg,.jpg,.jpeg" hidden aria-label="Drone photo of the tower" onChange={e=>{onFile(e.target.files?.[0]);e.target.value=''}}/>
+  {picture?<img src={picture} alt="Drone photo of the tower"/>:<span className="st-photo-icon"><Camera size={22}/></span>}
+  <div><b>{file?file.name:site?.photo_key?'Placed from this drone photo':'Drone photo of the tower'}</b>
+   {reading?<small>Reading its GPS position…</small>:error?<small className="err" role="alert">{error}</small>
+    :place?<small className="good"><CheckCircle2 size={13}/> Location found: {place.latitude.toFixed(6)}, {place.longitude.toFixed(6)}{place.camera?` · ${place.camera}`:''}</small>
+    :<small>{site?'Upload a new one to place the tower where it was taken.':'The original JPEG from the drone. Its GPS position places the tower on the map.'}</small>}</div>
+  <button type="button" className="btn outline" disabled={reading} onClick={()=>input.current?.click()}>{file||site?.photo_key?'Change photo':'Choose photo'}</button></div>}
+
 function TowerForm({site,others,onClose,onSaved}:{site:Site|null;others:Site[];onClose:()=>void;onSaved:(s:Site)=>void}){
- const [picking,setPicking]=useState(false);
+ const [picking,setPicking]=useState(false),[photo,setPhoto]=useState<File|null>(null),[place,setPlace]=useState<PhotoPlace|null>(null),[reading,setReading]=useState(false),[photoError,setPhotoError]=useState(''),turn=useRef(0);
  const [f,setF]=useState<Form>(site?toForm(site):emptyForm),[touched,setTouched]=useState(false),[saving,setSaving]=useState(false),[error,setError]=useState('');
- const errors=validate(f),bad=Object.keys(errors).length>0;
+ const errors=validate(f),base=place?[place.latitude,place.longitude]:site?.photo_key?[site.photo_latitude!,site.photo_longitude!]:null,far=place?.pin_max_m||500;
+ const moved=base&&f.latitude.trim()&&f.longitude.trim()&&!errors.latitude&&!errors.longitude?metres(base[0],base[1],+f.latitude,+f.longitude):0;
+ if(moved>far)errors.latitude=`${(moved/1000).toFixed(1)} km from where the photo was taken: at most ${far} m`;
+ const bad=Object.keys(errors).length>0||reading||(!site&&!place);
+ async function choose(file:File|undefined){if(!file)return;const n=++turn.current;setPhoto(file);setPlace(null);setPhotoError('');setReading(true);
+  if(!site)setF(v=>({...v,latitude:'',longitude:''}));
+  try{const form=new FormData();form.append('photo',file.slice(0,2*1024*1024),file.name);  // the position is at the start of the file
+   const p=await request<PhotoPlace>('/api/v1/sites/photo-location',{method:'POST',body:form});if(n!==turn.current)return;
+   setPlace(p);setF(v=>({...v,latitude:String(p.latitude),longitude:String(p.longitude)}));setPicking(true)}
+  catch(e){if(n===turn.current){setPhoto(null);setPhotoError(errText(e))}}finally{if(n===turn.current)setReading(false)}}
  const set=(k:keyof Form)=>(e:React.ChangeEvent<HTMLInputElement|HTMLSelectElement|HTMLTextAreaElement>)=>setF({...f,[k]:e.target.value});
  const field=(k:keyof Form,label:string,props:React.InputHTMLAttributes<HTMLInputElement>={})=><label className={'st-field'+(touched&&errors[k]?' bad':'')}><span>{label}</span><input value={f[k]} onChange={set(k)} {...props}/>{touched&&errors[k]&&<small>{errors[k]}</small>}</label>;
- async function save(){setTouched(true);if(bad)return;setSaving(true);setError('');
-  try{const saved=site?await request<Site>(`/api/v1/sites/${site.id}`,json('PATCH',payload(f,true))):await request<Site>('/api/v1/sites',json('POST',payload(f,false)));toast.success(site?'Tower updated':'Tower added',`${saved.code} · ${saved.name}`);onSaved(saved)}
+ async function save(){setTouched(true);if(!site&&!place&&!reading&&!photoError)setPhotoError('Upload a drone photo first: a tower cannot be added without it');if(bad)return;setSaving(true);setError('');
+  try{const form=new FormData();if(photo&&place)form.append('photo',photo,photo.name);
+   if(!site)form.append('data',JSON.stringify(payload(f,false)));else if(photo&&place)await request<Site>(`/api/v1/sites/${site.id}/location-photo`,{method:'PUT',body:form});
+   const saved=site?await request<Site>(`/api/v1/sites/${site.id}`,json('PATCH',payload(f,true))):await request<Site>('/api/v1/sites',{method:'POST',body:form});toast.success(site?'Tower updated':'Tower added',`${saved.code} · ${saved.name}`);onSaved(saved)}
   catch(e){setError(errText(e));toast.error(site?'Could not save the tower':'Could not add the tower',e)}finally{setSaving(false)}}
  useEffect(()=>{const k=(e:KeyboardEvent)=>{if(e.key==='Escape')onClose()};window.addEventListener('keydown',k);return()=>window.removeEventListener('keydown',k)},[onClose]);
  return <div className="st-overlay" onMouseDown={e=>{if(e.target===e.currentTarget)onClose()}}><form className="st-modal" onSubmit={e=>{e.preventDefault();save()}}>
@@ -55,15 +83,18 @@ function TowerForm({site,others,onClose,onSaved}:{site:Site|null;others:Site[];o
    <div className="st-grid"><label className="st-field"><span>Structure type</span><select value={f.tower_type} onChange={set('tower_type')}>{[...new Set([...STRUCTURES,f.tower_type])].map(s=><option key={s}>{s}</option>)}</select></label>
     {field('height_m','Height (m)',{inputMode:'decimal',placeholder:'e.g. 45'})}
     {site&&<label className="st-field"><span>Status</span><select value={f.status} onChange={set('status')}>{STATUSES.map(s=><option key={s.id} value={s.id}>{s.label}</option>)}</select></label>}</div>
-   <div className="st-section-title st-section-row">Location<button type="button" className={'btn outline st-map-toggle'+(picking?' on':'')} onClick={()=>setPicking(!picking)}><MapPin size={13}/>{picking?'Hide map':'Select on map'}</button></div>
-   <div className="st-grid">{field('latitude','Latitude',{inputMode:'decimal',placeholder:'17.3850'})}{field('longitude','Longitude',{inputMode:'decimal',placeholder:'78.4867'})}
+   <div className="st-section-title st-section-row">{site?'Location':'Location *'}<button type="button" className={'btn outline st-map-toggle'+(picking?' on':'')} disabled={!site&&!place} onClick={()=>setPicking(!picking)}><MapPin size={13}/>{picking?'Hide map':'Select on map'}</button></div>
+   <PhotoStep site={site} file={photo} place={place} reading={reading} error={photoError} onFile={choose}/>
+   {!!place?.nearby.filter(n=>n.code!==site?.code).length&&<div className="notice st-near"><AlertTriangle size={15}/><span>{place.nearby.filter(n=>n.code!==site?.code).map(n=>`${n.code} is ${n.distance_m} m away`).join(', ')}. Check that this is a different tower.</span></div>}
+   {place&&<p className="muted st-pin-note">The pin is where the drone was. Drag it to the tower itself if needed, up to {far} m.</p>}
+   <div className="st-grid">{field('latitude','Latitude',{inputMode:'decimal',placeholder:'From the photo',disabled:!site&&!place})}{field('longitude','Longitude',{inputMode:'decimal',placeholder:'From the photo',disabled:!site&&!place})}
     {picking&&<div className="st-span"><LocationPicker lat={f.latitude.trim()===''?null:Number(f.latitude)} lon={f.longitude.trim()===''?null:Number(f.longitude)}
-      others={others.filter(o=>o.id!==site?.id)} onPick={(a,b)=>setF(v=>({...v,latitude:String(a),longitude:String(b)}))}/></div>}
+      key={place?`${place.latitude},${place.longitude}`:'site'} others={others.filter(o=>o.id!==site?.id)} onPick={(a,b)=>setF(v=>({...v,latitude:String(a),longitude:String(b)}))}/></div>}
     <label className="st-field st-span"><span>Address</span><input value={f.address} onChange={set('address')} placeholder="Street, area, PIN"/></label>
     <label className="st-field st-span"><span>Notes</span><textarea rows={3} value={f.notes} onChange={set('notes')} placeholder="Access, permits, landlord contact…"/></label></div>
    {error&&<div className="error st-form-error"><AlertTriangle size={16}/>{error}</div>}
   </div>
-  <div className="st-modal-foot"><button type="button" className="btn outline" onClick={onClose}>Cancel</button><button type="submit" className="btn primary" disabled={saving||(touched&&bad)}>{saving?'Saving…':site?'Save changes':<><Plus size={15}/>Add tower</>}</button></div>
+  <div className="st-modal-foot"><button type="button" className="btn outline" onClick={onClose}>Cancel</button><button type="submit" className="btn primary" disabled={saving||reading||(touched&&bad)}>{saving?'Saving…':site?'Save changes':<><Plus size={15}/>Add tower</>}</button></div>
  </form></div>;
 }
 
@@ -79,7 +110,7 @@ function Confirm({title,body,action,danger,onCancel,onConfirm}:{title:string;bod
 function Progress({done,total}:{done:number;total:number}){const pct=total?Math.round(done*100/total):0;
  return <div className="st-progress" title={`${done} of ${total} images approved in QC`}><div><i style={{width:pct+'%'}}/></div><small>{total?`${done}/${total}`:'—'}</small></div>}
 
-function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>Promise<unknown>;canManage:boolean}){
+function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,canManage,canDelete}:{site:SiteRow;onClose:()=>void;onEdit:()=>void;onArchive:()=>void;onDelete:()=>void;go:(p:string)=>void;select:(id:number)=>void;reload:()=>Promise<unknown>;canManage:boolean;canDelete:boolean}){
  const [rows,setRows]=useState<InspectionRow[]|null>(null),[error,setError]=useState(''),[adding,setAdding]=useState(false),[deleting,setDeleting]=useState<InspectionRow|null>(null);
  const load=()=>request<InspectionRow[]>(`/api/v1/sites/${site.id}/inspections-summary`).then(setRows).catch(e=>setError(errText(e)));
  useEffect(()=>{setRows(null);setError('');setAdding(false);setDeleting(null);load()},[site.id]);
@@ -99,6 +130,7 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
   {deleting&&<DeleteInspectionDialog inspection={deleting} onClose={()=>setDeleting(null)} onDeleted={()=>Promise.all([load(),reload()])}/>}
   <div className="st-drawer-body">
    <div className="st-kpis"><div><strong>{s.inspections}</strong><small>Inspections</small></div><div><strong>{s.photos}</strong><small>Photos{s.videos?` · ${s.videos} video`:''}</small></div><div><strong>{s.models}</strong><small>3D models</small></div><div className={s.items_with_defects?'warn':''}><strong>{s.items_with_defects}</strong><small>With defects</small></div></div>
+   {site.photo_key&&<img className="st-drawer-photo" src={sitePhoto(site)} alt={`Drone photo of ${site.code}`} loading="lazy"/>}
    <div className="st-details">
     <div><span>Region</span><b>{site.region||'—'}</b></div><div><span>Operator</span><b>{site.operator||'—'}</b></div>
     <div><span>Structure</span><b>{site.tower_type}{site.height_m?` · ${site.height_m} m`:''}</b></div>
@@ -119,19 +151,19 @@ function SiteDrawer({site,onClose,onEdit,onArchive,onDelete,go,select,reload,can
      {r.qc&&<div><QcBadge qc={r.qc}/><QcBy qc={r.qc}/></div>}
      <div className="st-ins-people"><span>Inspected by <b>{r.inspected_by||NOT_RECORDED}</b></span><span>Created by <b>{r.created_by||NOT_RECORDED}</b></span>{!!r.uploads?.length&&<span>Files uploaded by <b>{names(r.uploads)}</b></span>}</div>
      {r.latest_job&&['queued','running','failed'].includes(r.latest_job.status)&&<small className={'st-job '+r.latest_job.status}>{r.latest_job.kind==='reconstruction'?'3D build':'Detection'} {r.latest_job.status}{r.latest_job.status==='running'?` · ${r.latest_job.progress}%`:''}</small>}
-     <div className="st-ins-links"><button className="text-btn" onClick={()=>open('detection')}>Detections</button><button className="text-btn" onClick={()=>open('review')}><ClipboardCheck size={12}/>QC review</button><button className="text-btn" onClick={()=>open('reconstruction')}><Box size={12}/>3D</button><button className="text-btn" onClick={()=>open('assets')}>Inventory <ArrowRight size={12}/></button>{canManage&&<button className="text-btn st-del" onClick={()=>setDeleting(r)}><Trash2 size={12}/>Delete</button>}</div>
+     <div className="st-ins-links"><button className="text-btn" onClick={()=>open('detection')}>Detections</button><button className="text-btn" onClick={()=>open('review')}><ClipboardCheck size={12}/>QC review</button><button className="text-btn" onClick={()=>open('reconstruction')}><Box size={12}/>3D</button><button className="text-btn" onClick={()=>open('assets')}>Inventory <ArrowRight size={12}/></button>{canDelete&&<button className="text-btn st-del" onClick={()=>setDeleting(r)}><Trash2 size={12}/>Delete</button>}</div>
     </div>)}</div>}
   </div>
   {canManage&&<div className="st-drawer-foot">
    <button className="btn outline" onClick={onArchive}>{archived?<><ArchiveRestore size={14}/>Restore</>:<><Archive size={14}/>Archive</>}</button>
-   <button className="btn outline st-danger-outline" onClick={onDelete} disabled={s.inspections>0} title={s.inspections?'Towers with inspections can be archived, not deleted':'Delete this empty tower'}><Trash2 size={14}/>Delete</button>
+   {canDelete&&<button className="btn outline st-danger-outline" onClick={onDelete} disabled={s.inspections>0} title={s.inspections?'Towers with inspections can be archived, not deleted':'Delete this empty tower'}><Trash2 size={14}/>Delete</button>}
    {site.created_at&&<small className="muted">Added {fmtDate(site.created_at)}</small>}
   </div>}
  </aside></div>;
 }
 
-type Props={go:(page:string)=>void;selectSite:(id:number)=>void;onChanged:()=>unknown;addSignal:number;canManage:boolean};
-export default function SitesPage({go,selectSite,onChanged,addSignal,canManage}:Props){
+type Props={go:(page:string)=>void;selectSite:(id:number)=>void;onChanged:()=>unknown;addSignal:number;canManage:boolean;canDelete:boolean};
+export default function SitesPage({go,selectSite,onChanged,addSignal,canManage,canDelete}:Props){
  const [rows,setRows]=useState<SiteRow[]|null>(null),[error,setError]=useState(''),[view,setView]=useState<'table'|'map'>(()=>{try{return localStorage.getItem('aeromind.sites.view')==='map'?'map':'table'}catch{return 'table'}});
  const switchView=(v:'table'|'map')=>{setView(v);try{localStorage.setItem('aeromind.sites.view',v)}catch{}};
  const [query,setQuery]=useState(''),[status,setStatus]=useState('current'),[region,setRegion]=useState(''),[structure,setStructure]=useState(''),[sort,setSort]=useState('code');
@@ -186,7 +218,7 @@ export default function SitesPage({go,selectSite,onChanged,addSignal,canManage}:
      <td><button className="text-btn" onClick={e=>{e.stopPropagation();setOpenId(s.id)}}>Details <ArrowRight size={13}/></button></td>
     </tr>)}</tbody></table></div>}
   </section>
-  {current&&<SiteDrawer site={current} onClose={()=>setOpenId(null)} go={go} select={selectSite} reload={changed} canManage={canManage} onEdit={()=>setForm({site:current})}
+  {current&&<SiteDrawer site={current} onClose={()=>setOpenId(null)} go={go} select={selectSite} reload={changed} canManage={canManage} canDelete={canDelete} onEdit={()=>setForm({site:current})}
     onArchive={()=>current.status==='archived'?request(`/api/v1/sites/${current.id}`,json('PATCH',{status:'active'})).then(()=>{toast.success(`${current.code} restored`);return changed()}).catch(e=>{setError(errText(e));toast.error('Could not restore the tower',e)}):setConfirm({kind:'archive',site:current})}
     onDelete={()=>setConfirm({kind:'delete',site:current})}/>}
   {form&&<TowerForm site={form.site} others={all} onClose={()=>setForm(null)} onSaved={async s=>{setForm(null);await changed();setOpenId(s.id)}}/>}

@@ -4,20 +4,20 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from contextlib import asynccontextmanager
 import datetime as dt
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, BackgroundTasks, Query, Request
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Header, BackgroundTasks, Query, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, FileResponse, JSONResponse
 from fastapi.encoders import jsonable_encoder
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, update, delete, inspect, text, and_, or_, BigInteger
 from .database import Base, engine, SessionLocal
 from .models import PointCloudFile, Site, Inspection, Media, Asset, Defect, Job, Model3D, RegistrationCandidate, Detection, ImageReview, ReviewEvent, Annotation, Structure, StructureFit, CadScene, TrainingRun, DetectionClass, ServerSetting, ChunkedUpload, ChunkedPart, WorkerTask, now
-from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training, procs
+from . import detector, vendor, condition, frames, reconstruct, registration, storage, gpu, media_paths, yolo_labels, training, procs, site_photo
 from . import classes as fixed_classes  # the fixed class list (class ids)
 from .tasks import ROOT  # uploads folder; it and the 3D/reference folders are backed by the bucket when one is configured
 from . import auth
@@ -124,8 +124,8 @@ async def authentication_gate(request,call_next):
     if public or request.method=='OPTIONS' or os.getenv('AUTH_DISABLED','false').lower()=='true':return await call_next(request)
     user=await run_in_threadpool(_signed_in_user,auth.token_from(request))
     if not user:return JSONResponse({'detail':'Authentication required'},401,{'WWW-Authenticate':'Bearer'})
-    required=auth.minimum_role(path,request.method)
-    if auth.ROLE_LEVEL.get(user.role,-1)<auth.ROLE_LEVEL[required]:return JSONResponse({'detail':f'{required.title()} role required'},403)
+    need=auth.required_permission(path,request.method)
+    if not auth.allowed(user,need):return JSONResponse({'detail':auth.refusal(need)},403)
     request.state.auth_user=user
     return await call_next(request)
 class SyncedFiles(StaticFiles):
@@ -295,11 +295,71 @@ def workspace(db:Session=Depends(get_db)):
     return fast_json({'sites':sites(db),'inspections':inspections(None,db),'assets':assets(None,db),'defects':defects(db),'jobs':jobs(db),'stats':dashboard(db)})
 @app.get('/api/v1/sites')
 def sites(db:Session=Depends(get_db)): return [to_dict(x) for x in db.scalars(select(Site).order_by(Site.id)).all()]
+@app.post('/api/v1/sites/photo-location')
+def photo_location(photo:UploadFile=File(...),db:Session=Depends(get_db)):
+    """Where a drone photo was taken, before the tower is saved (the first megabyte of the file is enough), and the towers close by."""
+    p=site_photo.read(photo.file.read(2*1024*1024));at=(p['latitude'],p['longitude'])
+    near=sorted((round(d),c) for c,la,lo in db.execute(select(Site.code,Site.latitude,Site.longitude).where(Site.latitude.is_not(None),Site.longitude.is_not(None),Site.status!='archived'))
+                if (d:=site_photo.distance_m(at,(la,lo)))<=site_photo.NEARBY_M)
+    return p|{'pin_max_m':site_photo.PIN_MAX_M,'nearby':[{'code':c,'distance_m':d} for d,c in near[:3]]}
+def _store_site_photo(x,photo):
+    """Check and store the photo that places tower x. Returns its position; the caller commits (and removes the files if that fails)."""
+    data,at=site_photo.receive(photo);small=site_photo.preview(data);key=site_photo.key_for(x.code,photo.filename)
+    try:
+        for k,b in ((key,data),(site_photo.preview_key(key),small)):p=ROOT/k;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(b);storage.push(p)
+    except Exception:_drop_site_photo(key);raise
+    x.photo_key,x.photo_latitude,x.photo_longitude=key,at['latitude'],at['longitude'];return at
+def _drop_site_photo(key):
+    for k in (key,site_photo.preview_key(key)) if key else ():(ROOT/k).unlink(missing_ok=True);storage.delete(ROOT/k)
 @app.post('/api/v1/sites',status_code=201)
-def create_site(data:SiteIn,request:Request,db:Session=Depends(get_db)):
-    d=_clean_site(data.model_dump())
+def create_site(request:Request,data:str=Form(''),photo:UploadFile|None=File(None),db:Session=Depends(get_db)):
+    """Add a tower: data = its fields (SiteIn as JSON), photo = a drone photo of it. The photo is required: its GPS position
+    places the tower. Coordinates in data may move the pin from the drone to the tower itself (site_photo.PIN_MAX_M)."""
+    if photo is None:raise HTTPException(422,'Upload a drone photo of the tower: its GPS position places the tower on the map')
+    try:d=_clean_site(SiteIn.model_validate_json(data).model_dump())
+    except ValidationError as e:raise HTTPException(422,'; '.join(f"{'.'.join(map(str,x['loc'])) or 'data'}: {x['msg']}" for x in e.errors()[:3])) from None
+    if (d['latitude'] is None)!=(d['longitude'] is None):raise HTTPException(422,'Enter both coordinates, or neither')
     if db.scalar(select(Site).where(func.lower(Site.code)==d['code'].lower())): raise HTTPException(409,f"Tower ID {d['code']} already exists")
-    x=Site(**d);x.created_by_id,x.created_by=who(request);db.add(x);db.flush();log_event(db,request,'tower',x.id,'created',site_id=x.id,label=f'{x.code} · {x.name}');db.commit();db.refresh(x);return to_dict(x)
+    x=Site(**d);at=_store_site_photo(x,photo)
+    try:
+        if x.latitude is None:x.latitude,x.longitude=at['latitude'],at['longitude']
+        site_photo.check_pin(x.latitude,x.longitude,at['latitude'],at['longitude'])
+        x.created_by_id,x.created_by=who(request);db.add(x);db.flush();log_event(db,request,'tower',x.id,'created','located from a drone photo',site_id=x.id,label=f'{x.code} · {x.name}');db.commit()
+    except IntegrityError:db.rollback();_drop_site_photo(x.photo_key);raise HTTPException(409,f"Tower ID {d['code']} already exists")
+    except Exception:db.rollback();_drop_site_photo(x.photo_key);raise
+    db.refresh(x);return to_dict(x)
+@app.put('/api/v1/sites/{site_id}/location-photo')
+def replace_site_photo(site_id:int,request:Request,photo:UploadFile=File(...),db:Session=Depends(get_db)):
+    """Place an existing tower where this drone photo was taken (towers added before a photo was required, or a wrong location)."""
+    x=db.get(Site,site_id)
+    if not x:raise HTTPException(404,'Site not found')
+    old=x.photo_key;at=_store_site_photo(x,photo);new=x.photo_key
+    try:
+        changes=row_changes(x,{'latitude':at['latitude'],'longitude':at['longitude']},SITE_FIELDS)+['Location photo: '+('replaced' if old else 'added')]
+        x.latitude,x.longitude=at['latitude'],at['longitude'];x.updated_by_id,x.updated_by=who(request);x.updated_at=now()
+        log_event(db,request,'tower',x.id,'changed',site_id=x.id,label=f'{x.code} · {x.name}',changes=changes);db.commit()
+    except Exception:db.rollback();_drop_site_photo(new);raise
+    _drop_site_photo(old);db.refresh(x);return to_dict(x)
+@app.post('/api/v1/sites/{site_id}/locate-from-photos')
+def locate_from_photos(site_id:int,request:Request,db:Session=Depends(get_db)):
+    """Place a tower that has no location at the middle of where its inspections' drone photos were taken (they circle it)."""
+    x=db.get(Site,site_id)
+    if not x:raise HTTPException(404,'Site not found')
+    if x.latitude is not None:raise HTTPException(409,f'{x.code} already has a location')
+    keys=db.scalars(select(Media.storage_key).join(Inspection,Inspection.id==Media.inspection_id).where(Inspection.site_id==x.id,Media.parent_media_id.is_(None),Media.content_type=='image/jpeg').order_by(Media.id)).all()
+    if not keys:raise HTTPException(422,'This tower has no JPEG photos yet')
+    n=min(24,len(keys));keys=[keys[i*len(keys)//n] for i in range(n)]
+    def at(key):
+        try:p=site_photo.read(storage.read_head(ROOT/key));return p['latitude'],p['longitude']
+        except HTTPException:return None  # no usable GPS in this one
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as pool:found=[p for p in pool.map(at,keys) if p]
+    if not found:raise HTTPException(422,'The photos of this tower have no GPS position. Add its location under Projects & Sites')
+    here=site_photo.middle(found)
+    if here is None:raise HTTPException(422,'The photos of this tower were taken at different places. Add its location under Projects & Sites')
+    (lat,lon),used=here;changes=row_changes(x,{'latitude':lat,'longitude':lon},SITE_FIELDS)+[f'Placed from {used} of its photos']
+    x.latitude,x.longitude=lat,lon;x.updated_by_id,x.updated_by=who(request);x.updated_at=now()
+    log_event(db,request,'tower',x.id,'changed',site_id=x.id,label=f'{x.code} · {x.name}',changes=changes);db.commit();db.refresh(x);return to_dict(x)|{'photos_used':used}
 def _clean_site(d):
     """Trimmed text; empty optional text becomes NULL; tower IDs are stored upper-case (TWR-004)."""
     for k in ('code','name','region','tower_type','operator','address','notes'):
@@ -317,6 +377,11 @@ def update_site(site_id:int,data:SiteUpdate,request:Request,db:Session=Depends(g
     for k in ('code','name','region','tower_type','status'):
         if k in d and d[k] is None:raise HTTPException(422,f'{k} cannot be empty')
     if d.get('code') and db.scalar(select(Site).where(func.lower(Site.code)==d['code'].lower(),Site.id!=site_id)):raise HTTPException(409,f"Tower ID {d['code']} already exists")
+    if 'latitude' in d or 'longitude' in d:
+        lat,lon=d.get('latitude',x.latitude),d.get('longitude',x.longitude)
+        if (lat is None)!=(lon is None):raise HTTPException(422,'Enter both coordinates, or neither')
+        if lat is None and x.latitude is not None:raise HTTPException(422,'A tower keeps its location: move it instead of removing it')
+        if lat is not None and x.photo_key and (lat,lon)!=(x.latitude,x.longitude):site_photo.check_pin(lat,lon,x.photo_latitude,x.photo_longitude)
     if changes:=row_changes(x,d,SITE_FIELDS):
         action='archived' if d.get('status')=='archived'!=x.status else 'restored' if x.status=='archived'!=d.get('status','archived') else 'changed'
         for k,v in d.items():setattr(x,k,v)
@@ -329,7 +394,7 @@ def site_history(site_id:int,db:Session=Depends(get_db)):
 ACTIVITY_PAGE=100
 @app.get('/api/v1/activity')
 def activity(user_id:int|None=None,site_id:int|None=None,kinds:str='',since:dt.datetime|None=None,until:dt.datetime|None=None,before_id:int|None=None,db:Session=Depends(get_db)):
-    """Everything people did, newest first, a page at a time (before_id = the last id already shown). Managers and admins (auth.minimum_role)."""
+    """Everything people did, newest first, a page at a time (before_id = the last id already shown). Needs the 'activity' permission (auth.required_permission)."""
     utc=lambda t:t.astimezone(dt.timezone.utc) if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
     q=select(ReviewEvent)
     if user_id:q=q.where(ReviewEvent.user_id==user_id)
@@ -355,7 +420,7 @@ def delete_site(site_id:int,request:Request,db:Session=Depends(get_db)):
     a=db.scalar(select(func.count()).select_from(Asset).where(Asset.site_id==site_id))
     if n or a:raise HTTPException(409,f'{x.code} has {n} inspection(s) and {a} asset(s); archive it instead of deleting')
     forget_target(db,'tower',[x.id]);log_event(db,request,'tower',-x.id,'deleted',label=f'{x.code} · {x.name}')
-    db.delete(x);db.commit();return Response(status_code=204)
+    photo=x.photo_key;db.delete(x);db.commit();_drop_site_photo(photo);return Response(status_code=204)
 @app.get('/api/v1/sites-overview')
 def sites_overview(db:Session=Depends(get_db)):
     """Every tower with the numbers the Projects & Sites page shows: inspections, files, QC progress, 3D models, defects."""
@@ -498,8 +563,9 @@ def _workflow(db,x):
            {'key':'boxes','label':'Place and review 3D equipment boxes','page':'twin','done':boxes_ok/boxes if boxes else 0.0,'detail':f'{boxes} boxes · {boxes_ok} approved' if boxes else 'Not generated yet'}]
     return {'steps':steps,'progress':round(sum(st['done'] for st in steps)/len(steps)*100)}
 @app.get('/api/v1/overview')
-def overview(days:int=Query(90,ge=7,le=366),db:Session=Depends(get_db)):
-    """Everything the Overview page shows: totals, daily activity, the latest inspection's workflow, towers and recent jobs."""
+def overview(days:int=Query(90,ge=7,le=366),site_id:int|None=None,db:Session=Depends(get_db)):
+    """Everything the Overview page shows: totals, daily activity, the latest inspection's workflow (of one tower with site_id,
+    else of all current towers), towers and recent jobs. One answer for the inspection card and the map, so they agree."""
     from datetime import timedelta
     today=now().date();start=today-timedelta(days=days-1);day=lambda d:(d if d.tzinfo else d.replace(tzinfo=now().tzinfo)).date()
     activity={(start+timedelta(days=i)).isoformat():{'approved':0,'inspections':0,'models':0} for i in range(days)}
@@ -515,18 +581,19 @@ def overview(days:int=Query(90,ge=7,le=366),db:Session=Depends(get_db)):
         own=[i for i in newest if i.site_id==st['id']]
         st['cover_media_id']=next((covers[i.id] for i in own if i.id in covers),None)
         st['last_inspection']={'id':own[0].id,'label':own[0].label} if own else None
-    latest=next((i for i in newest if i.id in covers),None)
+    archived={st['id'] for st in sites if st['status']=='archived'}
+    latest=next((i for i in newest if (i.site_id==site_id if site_id else i.site_id not in archived)),None)
     latest_out=None
     if latest:
-        site=db.get(Site,latest.site_id)
-        latest_out=to_dict(latest)|{'site':{'id':site.id,'code':site.code,'name':site.name} if site else None,'cover_media_id':covers[latest.id]}|_workflow(db,latest)
+        site=next((st for st in sites if st['id']==latest.site_id),None)
+        latest_out=to_dict(latest)|{'site':{k:site[k] for k in ('id','code','name','latitude','longitude','photo_key')} if site else None,'cover_media_id':covers.get(latest.id)}|_workflow(db,latest)
     jobs=[]
     for j,i,st in db.execute(select(Job,Inspection,Site).join(Inspection,Inspection.id==Job.inspection_id).join(Site,Site.id==Inspection.site_id).order_by(Job.id.desc()).limit(25)):
         jobs.append({'id':j.id,'kind':j.kind,'status':j.status,'stage':j.stage,'progress':j.progress,'detail':j.detail,'inspection':{'id':i.id,'label':i.label},'site':{'id':st.id,'code':st.code}})
     live=[x for x in sites if x['status']!='archived'];tot=lambda k:sum(x['stats'][k] for x in live)
     return {'totals':{'sites':len(live),'inspections':tot('inspections'),'images':tot('images'),'approved_images':tot('approved_images'),'items':tot('items'),
                       'items_with_defects':tot('items_with_defects'),'poor_or_critical':tot('poor_or_critical'),'models':tot('models'),'boxes_3d':tot('boxes_3d'),'jobs_running':tot('jobs_running')},
-            'activity':[{'date':k,**v} for k,v in activity.items()],'latest':latest_out,'sites':sites,'jobs':jobs}
+            'activity':[{'date':k,**v} for k,v in activity.items()],'latest':latest_out,'latest_for':site_id,'sites':sites,'jobs':jobs}
 @app.get('/api/v1/sites/{site_id}/inspections-summary')
 def site_inspections_summary(site_id:int,db:Session=Depends(get_db)):
     """The tower's inspections, newest first, each with its files, QC progress, detection runs and 3D models."""
@@ -904,8 +971,8 @@ def delete_media_files(inspection_id:int,data:MediaDeleteIn,request:Request,db:S
     items=top+db.scalars(select(Media).where(Media.parent_media_id.in_([m.id for m in top]))).all();ids=[x.id for x in items]
     worked=any(db.scalar(select(func.count()).select_from(model).where(model.media_id.in_(ids))) for model in (Detection,ImageReview,Annotation))
     user=getattr(request.state,'auth_user',None)
-    if worked and user is not None and auth.ROLE_LEVEL.get(user.role,-1)<auth.ROLE_LEVEL['manager']:
-        raise HTTPException(403,'Some of these files already have detections or reviews: deleting them needs the manager role')
+    if worked and user is not None and not auth.allowed(user,'delete'):
+        raise HTTPException(403,'Some of these files already have detections or reviews: deleting them needs the permission to delete')
     event=log_event(db,request,'files',inspection_id,'deleted',f'{len(top)} file{"s" if len(top)!=1 else ""}',inspection_id=inspection_id,changes=file_list([m.filename for m in top]))
     return {'deleted':len(top),'frames':len(items)-len(top),**purge_media(db,items,event)}
 # ---------- deleting a whole inspection ----------

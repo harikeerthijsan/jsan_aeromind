@@ -1,12 +1,12 @@
 import {useEffect,useRef,useState} from 'react';
-import {Box,Camera,ClipboardList,Cpu,GraduationCap,RadioTower,RotateCcw,ShieldAlert,Trash2} from 'lucide-react';
+import {Box,Camera,ClipboardList,Cpu,GraduationCap,RadioTower,RotateCcw,ShieldAlert,Trash2,Users} from 'lucide-react';
 import {ReviewEvent,Site,request} from './api';
 import {Changes,NOT_RECORDED,onDateTime} from './People';
 
 type Page={events:ReviewEvent[];more:boolean;people:{id:number;name:string}[]};
-const KINDS=[['','All activity'],['tower','Towers'],['inspection','Inspections'],['photo','Photo approvals'],['box3d,structure,model','3D boxes and models'],['defect,asset','Defects and assets'],['files','Deleted files'],['run,training','AI, 3D and training runs']];
-const ICON:Record<string,typeof Box>={tower:RadioTower,inspection:ClipboardList,photo:Camera,box3d:Box,structure:Box,model:Box,defect:ShieldAlert,asset:ShieldAlert,files:Trash2,run:Cpu,training:GraduationCap};
-const THING:Record<string,string>={tower:'tower',inspection:'inspection',photo:'photo',box3d:'3D box',structure:'structure',asset:'asset',defect:'defect',training:'training run'};
+const KINDS=[['','All activity'],['tower','Towers'],['inspection','Inspections'],['photo','Photo approvals'],['box3d,structure,model','3D boxes and models'],['defect,asset','Defects and assets'],['files','Deleted files'],['run,training','AI, 3D and training runs'],['user','Users']];
+const ICON:Record<string,typeof Box>={tower:RadioTower,inspection:ClipboardList,photo:Camera,box3d:Box,structure:Box,model:Box,defect:ShieldAlert,asset:ShieldAlert,files:Trash2,run:Cpu,training:GraduationCap,user:Users};
+const THING:Record<string,string>={tower:'tower',inspection:'inspection',photo:'photo',box3d:'3D box',structure:'structure',asset:'asset',defect:'defect',training:'training run',user:'user'};
 const VERB:Record<string,string>={created:'Added',changed:'Changed',archived:'Archived',restored:'Restored',deleted:'Deleted',approved:'Approved',rejected:'Rejected',needs_evidence:'Asked for evidence on',needs_adjustment:'Marked for adjustment:',needs_review:'Reopened',moved:'Moved',started:'Started',cancelled:'Cancelled',activated:'Put into use:',inspected_by:'Changed'};
 const plural=(w:string)=>w==='3D box'?'3D boxes':w+'s';
 function title(e:ReviewEvent,n:number){

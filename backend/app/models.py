@@ -14,6 +14,7 @@ class User(Base):
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    permissions: Mapped[list | None] = mapped_column(JSON, nullable=True)  # chosen for this person (auth.PERMISSIONS); None = the role's usual ones
 
 class AuthSession(Base):
     __tablename__ = 'auth_sessions'
@@ -38,6 +39,10 @@ class Site(Base):
     operator: Mapped[str | None] = mapped_column(String(120), nullable=True)  # tower company / mobile operator
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # the drone photo that placed the tower on the map and the position in it (site_photo.py); None: added before photos were required
+    photo_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    photo_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    photo_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=now)
     created_by: Mapped[str | None] = mapped_column(String(160), nullable=True)
     created_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

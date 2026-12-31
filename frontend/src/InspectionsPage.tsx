@@ -4,10 +4,10 @@ import {Inspection,Job,Site} from './api';
 import {DeleteInspectionDialog,InspectionDialog,NOT_RECORDED,QcBadge,QcBy,names,onDate} from './People';
 import './inspections.css';
 
-type Props={inspections:Inspection[];sites:Site[];jobs:Job[];go:(page:string)=>void;selectSite:(id:number)=>void;site?:Site;reload:()=>Promise<unknown>;canManage:boolean};
+type Props={inspections:Inspection[];sites:Site[];jobs:Job[];go:(page:string)=>void;selectSite:(id:number)=>void;site?:Site;reload:()=>Promise<unknown>;canDelete:boolean};
 const inspectionCode=(id:number)=>`INS-${String(id).padStart(4,'0')}`;
 
-export default function InspectionsPage({inspections,sites,jobs,go,selectSite,site:current,reload,canManage}:Props){
+export default function InspectionsPage({inspections,sites,jobs,go,selectSite,site:current,reload,canDelete}:Props){
  const [editing,setEditing]=useState<Inspection|null>(null),[deleting,setDeleting]=useState<Inspection|null>(null);
  useEffect(()=>{reload()},[]);// QC approved since the app was opened
  // follows the tower picked at the top of the app; "All tower sites" here shows every tower
@@ -38,7 +38,7 @@ export default function InspectionsPage({inspections,sites,jobs,go,selectSite,si
     <td><span className={'is-person'+(inspection.inspected_by?'':' none')}>{inspection.inspected_by||NOT_RECORDED}<button onClick={()=>setEditing(inspection)} title="Change who inspected the tower" aria-label={`Change who inspected ${inspection.label}`}><Pencil size={12}/></button></span>{!!inspection.uploads?.length&&<small>Files uploaded by {names(inspection.uploads)}</small>}</td>
     <td><span className={'is-status '+(live?'live':done?'done':job?.status==='failed'?'failed':'draft')}>{live?<Cpu size={12}/>:done?<CheckCircle2 size={12}/>:<Clock3 size={12}/>} {jobLabel(job)}</span>{job&&<small>{job.stage.replaceAll('_',' ')}{live?` · ${job.progress}%`:''}</small>}</td>
     <td>{inspection.qc&&<><QcBadge qc={inspection.qc}/><QcBy qc={inspection.qc}/></>}</td>
-    <td><div className="is-actions"><button onClick={()=>{selectSite(inspection.site_id);go(`review?inspection=${inspection.id}`)}}>QC</button><button onClick={()=>open(inspection,'upload')}>Media</button><button className="is-open" onClick={()=>open(inspection,job?.kind==='reconstruction'?'reconstruction':done?'detection':'processing')} aria-label={`Open ${inspection.label}`}><ArrowRight size={15}/></button>{canManage&&<button className="is-delete" onClick={()=>setDeleting(inspection)} title="Delete inspection" aria-label={`Delete ${inspection.label}`}><Trash2 size={14}/></button>}</div></td>
+    <td><div className="is-actions"><button onClick={()=>{selectSite(inspection.site_id);go(`review?inspection=${inspection.id}`)}}>QC</button><button onClick={()=>open(inspection,'upload')}>Media</button><button className="is-open" onClick={()=>open(inspection,job?.kind==='reconstruction'?'reconstruction':done?'detection':'processing')} aria-label={`Open ${inspection.label}`}><ArrowRight size={15}/></button>{canDelete&&<button className="is-delete" onClick={()=>setDeleting(inspection)} title="Delete inspection" aria-label={`Delete ${inspection.label}`}><Trash2 size={14}/></button>}</div></td>
    </tr>})}</tbody></table>
    {!rows.length&&<div className="is-empty"><Search size={25}/><b>{inspections.length?'No matching inspections':'No inspections yet'}</b><span>{inspections.length?'Try another search or tower site.':'Use New Inspection above to create the first campaign.'}</span>{inspections.length&&<button onClick={()=>{setQuery('');setSiteId('all')}}>Clear filters</button>}</div>}</div>
   </section>

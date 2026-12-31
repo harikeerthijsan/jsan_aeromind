@@ -1,8 +1,8 @@
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {Area,AreaChart,CartesianGrid,ResponsiveContainer,Tooltip,XAxis,YAxis} from 'recharts';
 import {Box,Check,ChevronLeft,ChevronRight,Clock,Cpu,Layers,MapPin,RadioTower,Search,ShieldAlert} from 'lucide-react';
-import {API,request,Site} from './api';
-import {SitesMap} from './SiteMap';
+import {API,request,Site,sitePhoto} from './api';
+import {SitesMap} from './SiteMap';import {toast} from './toast';
 import './overview.css';
 
 /** Overview dashboard (layout inspired by the DNX admin template: dark highlight card, activity chart, card carousel,
@@ -13,7 +13,8 @@ type OvSite=Site&{stats:Stats;cover_media_id:number|null;last_inspection:{id:num
 type Step={key:string;label:string;page:string;done:number;detail:string};
 type Overview={totals:{sites:number;inspections:number;images:number;approved_images:number;items:number;items_with_defects:number;poor_or_critical:number;models:number;boxes_3d:number;jobs_running:number};
  activity:{date:string;approved:number;inspections:number;models:number}[];
- latest:{id:number;label:string;created_at:string;site:{id:number;code:string;name:string}|null;cover_media_id:number|null;steps:Step[];progress:number}|null;
+ latest:{id:number;label:string;created_at:string;site:Pick<Site,'id'|'code'|'name'|'latitude'|'longitude'|'photo_key'>|null;cover_media_id:number|null;steps:Step[];progress:number}|null;
+ latest_for:number|null;  // the tower `latest` was asked for; null: the newest of all current towers
  sites:OvSite[];jobs:{id:number;kind:string;status:string;stage:string;progress:number;detail:string;inspection:{id:number;label:string};site:{id:number;code:string}}[]};
 
 const thumb=(id:number|null|undefined,w=480)=>id?`${API}/api/v1/media/${id}/thumb?w=${w}`:'';
@@ -58,11 +59,17 @@ function WeekCalendar({data}:{data:Overview['activity']}){
  </section>;
 }
 
-function LatestInspection({latest,go,selectSite}:{latest:NonNullable<Overview['latest']>;go:(p:string)=>void;selectSite:(id:number)=>void}){
- const open=(page:string)=>{if(latest.site)selectSite(latest.site.id);go(page)};
- return <section className="ov-card ov-latest"><div className="ov-card-head"><h3>Latest inspection</h3><small>{ago(latest.created_at)}</small></div>
-  {latest.cover_media_id?<img className="ov-cover" src={thumb(latest.cover_media_id,720)} alt="" loading="lazy"/>:<div className="ov-cover ov-cover-empty"><RadioTower size={40}/></div>}
-  <h4>{latest.label}</h4><small className="ov-muted">{latest.site?`${latest.site.code} · ${latest.site.name}`:''}</small>
+/** The newest inspection of the tower picked at the top (tower), or of all current towers. The map shows the same tower. */
+function LatestInspection({latest,tower,loading,go,selectSite,onLocate,onAll}:{latest:Overview['latest'];tower:OvSite|null;loading:boolean;go:(p:string)=>void;selectSite:(id:number)=>void;onLocate:(id:number)=>void;onAll:()=>void}){
+ const open=(page:string)=>{const id=latest?.site?.id??tower?.id;if(id)selectSite(id);go(page)};
+ const site=latest?.site||tower,placed=site?.latitude!=null&&site?.longitude!=null;
+ const scope=<div className="ov-scope"><span>{tower?<>Tower <b>{tower.code}</b></>:'Newest of all towers'}</span>{tower&&<button onClick={onAll}>Show all towers</button>}</div>;
+ const place=site&&<div className="ov-place"><MapPin size={14}/>{placed?<><span>{site.latitude!.toFixed(5)}, {site.longitude!.toFixed(5)}</span><button onClick={()=>onLocate(site.id)}>Show on map</button></>:<><span>No location yet</span><button onClick={()=>open('projects')}>Add it</button></>}</div>;
+ if(loading)return <section className="ov-card ov-latest"><h3>Latest inspection</h3>{scope}<p className="ov-muted">Loading…</p></section>;
+ if(!latest)return <section className="ov-card ov-latest"><h3>Latest inspection</h3>{scope}{tower&&<><h4>{tower.code} · {tower.name}</h4>{place}</>}<p className="ov-muted">{tower?'This tower has no inspections yet.':'No inspections yet.'} Create one under Inspections and upload drone media.</p></section>;
+ return <section className="ov-card ov-latest"><div className="ov-card-head"><h3>Latest inspection</h3><small>{ago(latest.created_at)}</small></div>{scope}
+  {latest.cover_media_id?<img className="ov-cover" src={thumb(latest.cover_media_id,720)} alt="" loading="lazy"/>:latest.site?.photo_key?<img className="ov-cover" src={sitePhoto(latest.site)} alt="" loading="lazy"/>:<div className="ov-cover ov-cover-empty"><RadioTower size={40}/></div>}
+  <h4>{latest.label}</h4><small className="ov-muted">{latest.site?`${latest.site.code} · ${latest.site.name}`:''}</small>{place}
   <div className="ov-progress-head"><span>Workflow</span><b>{latest.progress}%</b></div><KnobBar value={latest.progress}/>
   <div className="ov-steps-head"><h3>Next steps</h3><small>{latest.steps.filter(s=>s.done>=1).length}/{latest.steps.length} done</small></div>
   <ol className="ov-steps">{latest.steps.map((s,i)=><li key={s.key}><button onClick={()=>open(s.page)} className={s.done>=1?'done':s.done>0?'part':''}>
@@ -70,14 +77,18 @@ function LatestInspection({latest,go,selectSite}:{latest:NonNullable<Overview['l
  </section>;
 }
 
-function TowerLocations({sites,selectedId,focusId,go,selectSite}:{sites:OvSite[];selectedId:number|null;focusId:number|null;go:(p:string)=>void;selectSite:(id:number)=>void}){
- const located=sites.filter(s=>s.latitude!=null&&s.longitude!=null).length;
- const picked=focusId==null?undefined:sites.find(s=>s.id===focusId),unplaced=picked&&(picked.latitude==null||picked.longitude==null)?picked:null;
- return <section className="ov-card ov-map-card"><div className="ov-map-head"><div><span className="ov-map-icon"><MapPin size={17}/></span><div><h3>Tower Sites Locations</h3><small>{located} of {sites.length} tower site{sites.length===1?'':'s'} mapped</small></div></div>
+/** All registered towers: a pin for each one with a location, and the others listed below the map until they have one. */
+function TowerLocations({sites,selectedId,focusId,focusKey,go,selectSite,canManage,onPlaced}:{sites:OvSite[];selectedId:number|null;focusId:number|null;focusKey:number;go:(p:string)=>void;selectSite:(id:number)=>void;canManage:boolean;onPlaced:()=>void}){
+ const current=sites.filter(s=>s.status!=='archived'),missing=current.filter(s=>s.latitude==null||s.longitude==null),[busy,setBusy]=useState<number|null>(null);
+ async function place(s:OvSite){setBusy(s.id);
+  try{const r=await request<{photos_used:number}>(`/api/v1/sites/${s.id}/locate-from-photos`,{method:'POST'});toast.success(`${s.code} is on the map`,`Placed at the middle of ${r.photos_used} drone photo position${r.photos_used===1?'':'s'}. Move the pin under Manage locations if needed.`);onPlaced()}
+  catch(e){toast.error(`Could not place ${s.code}`,e)}finally{setBusy(null)}}
+ return <section className="ov-card ov-map-card"><div className="ov-map-head"><div><span className="ov-map-icon"><MapPin size={17}/></span><div><h3>Tower Sites Locations</h3><small>{current.length-missing.length} of {current.length} registered tower{current.length===1?'':'s'} on the map</small></div></div>
   <button type="button" onClick={()=>go('projects')}>Manage locations</button></div>
-  <SitesMap sites={sites} selectedId={selectedId} focusId={focusId} onSelect={id=>{selectSite(id);go('tower')}}/>
-  {located>0&&unplaced&&<div className="ov-map-empty" role="status">{unplaced.code} has no location yet, so the map shows all towers. Add its latitude and longitude under Manage locations.</div>}
-  {!located&&<div className="ov-map-empty">Add latitude and longitude under Projects &amp; Sites to place towers on the map.</div>}
+  <SitesMap sites={sites} selectedId={selectedId} focusId={focusId} focusKey={focusKey} onSelect={id=>{selectSite(id);go('tower')}}/>
+  {missing.length>0&&<div className="ov-missing"><b>{missing.length===1?'1 tower has':`${missing.length} towers have`} no location yet</b><ul>{missing.map(s=><li key={s.id} className={s.id===focusId?'on':''}><span><strong>{s.code}</strong> {s.name}</span>
+   {canManage&&(s.stats.photos>0?<button type="button" disabled={busy!=null} onClick={()=>place(s)}>{busy===s.id?'Reading photos…':`Place from its ${s.stats.photos} photo${s.stats.photos===1?'':'s'}`}</button>
+    :<button type="button" onClick={()=>{selectSite(s.id);go('projects')}}>Add location</button>)}</li>)}</ul></div>}
  </section>;
 }
 
@@ -85,7 +96,7 @@ function TowerCards({sites,go,selectSite}:{sites:OvSite[];go:(p:string)=>void;se
  const row=useRef<HTMLDivElement>(null),scroll=(dir:number)=>row.current?.scrollBy({left:dir*(row.current.clientWidth*.8),behavior:'smooth'});
  return <section className="ov-section"><div className="ov-section-head"><h2>Tower sites</h2><div className="ov-arrows"><button onClick={()=>scroll(-1)} aria-label="Scroll left"><ChevronLeft size={18}/></button><button onClick={()=>scroll(1)} aria-label="Scroll right"><ChevronRight size={18}/></button></div></div>
   <div className="ov-tower-row" ref={row}>{sites.filter(s=>s.status!=='archived').map(s=>{const p=pct(s.stats.approved_images,s.stats.images);return <button key={s.id} className="ov-card ov-tower" onClick={()=>{selectSite(s.id);go('twin')}}>
-   {s.cover_media_id?<img src={thumb(s.cover_media_id)} alt="" loading="lazy"/>:<div className="ov-tower-empty"><RadioTower size={34}/><small>No photos yet</small></div>}
+   {s.cover_media_id?<img src={thumb(s.cover_media_id)} alt="" loading="lazy"/>:s.photo_key?<img src={sitePhoto(s)} alt="" loading="lazy"/>:<div className="ov-tower-empty"><RadioTower size={34}/><small>No photos yet</small></div>}
    <h4>{s.code} · {s.name}</h4><small className="ov-muted">{s.region||'—'}{s.tower_type?` · ${s.tower_type}`:''}{s.height_m?` · ${s.height_m} m`:''}</small>
    <div className="ov-progress-head"><span>QC approved</span><b>{s.stats.images?`${p}%`:'—'}</b></div><KnobBar value={p}/>
    <div className="ov-tower-foot"><span><Clock size={14}/>{s.stats.last_inspection_at?`Inspected ${ago(s.stats.last_inspection_at)}`:'Not inspected yet'}</span>
@@ -110,12 +121,18 @@ function JobsTable({jobs,go}:{jobs:Overview['jobs'];go:(p:string)=>void}){
     <button disabled={page>=pages-1} onClick={()=>setPage(page+1)} aria-label="Next page"><ChevronRight size={15}/></button></div></div></div></section>;
 }
 
-export default function OverviewPage({selectedId,go,selectSite}:{selectedId:number|null;go:(page:string)=>void;selectSite:(id:number)=>void}){
+export default function OverviewPage({selectedId,go,selectSite,canManage,onChanged}:{canManage:boolean;onChanged:()=>void;selectedId:number|null;go:(page:string)=>void;selectSite:(id:number)=>void}){
  const [data,setData]=useState<Overview|null>(null),[error,setError]=useState('');
  // the map opens on all towers and zooms in only once another tower is picked at the top of the page
- const [focusId,setFocusId]=useState<number|null>(null),shown=useRef(selectedId);
- useEffect(()=>{if(shown.current===selectedId)return;if(shown.current!=null)setFocusId(selectedId);shown.current=selectedId},[selectedId]);
- useEffect(()=>{let live=true;const load=()=>request<Overview>('/api/v1/overview').then(d=>{if(live){setData(d);setError('')}}).catch(e=>live&&setError(String(e)));load();const t=setInterval(load,60000);return()=>{live=false;clearInterval(t)}},[]);
+ // the picked tower drives both the map and the inspection card, and one answer from the server feeds both
+ const [focus,setFocus]=useState<{id:number|null;key:number}>({id:null,key:0}),shown=useRef(selectedId),mapRef=useRef<HTMLDivElement>(null),asked=useRef(0);
+ const [placed,setPlaced]=useState(0);
+ const pick=(id:number|null)=>setFocus(f=>({id,key:f.key+1}));
+ useEffect(()=>{if(shown.current===selectedId)return;const first=shown.current==null;shown.current=selectedId;if(!first)pick(selectedId)},[selectedId]);
+ const locate=(id:number)=>{shown.current=id;selectSite(id);pick(id);mapRef.current?.scrollIntoView({block:'nearest',behavior:'smooth'})};
+ useEffect(()=>{let live=true;const load=()=>{const n=++asked.current;  // an answer for the tower picked before must not replace a newer one
+   request<Overview>('/api/v1/overview'+(focus.id?`?site_id=${focus.id}`:'')).then(d=>{if(live&&n===asked.current){setData(d);setError('')}}).catch(e=>live&&setError(String(e)))};
+  load();const t=setInterval(load,30000);window.addEventListener('focus',load);return()=>{live=false;clearInterval(t);window.removeEventListener('focus',load)}},[focus.id,placed]);
  if(error&&!data)return <div className="error">{error}</div>;
  if(!data)return <div className="ov-loading">Loading overview…</div>;
  const t=data.totals,qc=pct(t.approved_images,t.images);
@@ -127,11 +144,10 @@ export default function OverviewPage({selectedId,go,selectSite}:{selectedId:numb
      <div className="ov-hero-foot"><span><RadioTower size={13}/>{t.sites} towers</span><span><Layers size={13}/>{t.models} 3D models</span><span className={t.items_with_defects?'warn':''}><ShieldAlert size={13}/>{t.items_with_defects} defects</span></div></section>
     <Activity data={data.activity}/>
    </div>
-   <TowerLocations sites={data.sites} selectedId={selectedId} focusId={focusId} go={go} selectSite={selectSite}/>
+   <div ref={mapRef}><TowerLocations sites={data.sites} selectedId={focus.id??data.latest?.site?.id??null} focusId={focus.id} focusKey={focus.key} go={go} selectSite={selectSite} canManage={canManage} onPlaced={()=>{setPlaced(n=>n+1);onChanged()}}/></div>
    <TowerCards sites={data.sites} go={go} selectSite={selectSite}/>
    <JobsTable jobs={data.jobs} go={go}/>
   </div>
-  <aside className="ov-rail"><WeekCalendar data={data.activity}/>{data.latest?<LatestInspection latest={data.latest} go={go} selectSite={selectSite}/>
-   :<section className="ov-card ov-latest"><h3>Latest inspection</h3><p className="ov-muted">No inspections with photos yet. Create one under Inspections and upload drone media.</p></section>}</aside>
+  <aside className="ov-rail"><WeekCalendar data={data.activity}/><LatestInspection latest={data.latest} tower={data.sites.find(x=>x.id===focus.id)||null} loading={data.latest_for!==focus.id} go={go} selectSite={selectSite} onLocate={locate} onAll={()=>pick(null)}/></aside>
  </div>;
 }

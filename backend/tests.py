@@ -167,6 +167,10 @@ def test_approve_image_annotations():
         bad=client.put(f"/api/v1/media/{m['id']}/annotations",json={'image_width':100,'image_height':80,'boxes':[{'class_name':'x','x1':5,'y1':5,'x2':5.5,'y2':40}]})
         assert bad.status_code==422 and len(client.get(f"/api/v1/media/{m['id']}/annotations").json()['annotations'])==0
 
+def _add_site(client, data, headers=None, photo=None):
+    """Add a tower the way the form does: its fields and a drone photo (taken at 17.38375, 78.467292 unless given)."""
+    import json
+    return client.post('/api/v1/sites', headers=headers, data={'data': json.dumps(data)}, files={'photo': ('DJI_0001.jpg', photo or _drone_jpeg(), 'image/jpeg')})
 def _drone_jpeg(orientation=6):
     """64x48 JPEG carrying the metadata a DJI camera writes: EXIF+GPS+MakerNote, XMP, ICC, IPTC, MPF index, comment."""
     import io
@@ -392,7 +396,7 @@ def test_condition_saved_and_exported(monkeypatch):
 
 def test_site_inventory_from_approved_images():
     with TestClient(app) as client:
-        site=client.post('/api/v1/sites',json={'code':'TWR-INV-'+str(__import__('uuid').uuid4())[:6],'name':'Inventory test'}).json()
+        site=_add_site(client,{'code':'TWR-INV-'+str(__import__('uuid').uuid4())[:6],'name':'Inventory test'}).json()
         i=client.post('/api/v1/inspections',json={'site_id':site['id'],'label':'Survey'}).json()
         up=lambda n:client.post(f"/api/v1/inspections/{i['id']}/media",files={'file':(n,b'\x89PNG\r\n\x1a\n','image/png')}).json()
         m1,m2=up('a.png'),up('b.png')
@@ -755,7 +759,7 @@ def test_login_sessions_and_role_enforcement(monkeypatch):
         vh={'Authorization':'Bearer '+viewer.json()['token']}
         assert client.get('/api/v1/auth/me',headers=vh).json()['role']=='viewer'
         assert client.get('/api/v1/sites',headers=vh).status_code==200
-        assert client.post('/api/v1/sites',headers=vh,json={'code':'NOPE','name':'Not allowed'}).status_code==403
+        assert _add_site(client,headers=vh,data={'code':'NOPE','name':'Not allowed'}).status_code==403
         admin=client.post('/api/v1/auth/login',json={'email':'admin@aeromind.local','password':'AeroMind@123'});assert admin.status_code==200
         ah={'Authorization':'Bearer '+admin.json()['token']}
         assert client.get('/api/v1/users',headers=ah).status_code==200
@@ -828,12 +832,12 @@ def test_small_parts_may_use_photo_boxes_when_consistent():
 
 def test_site_management():
     with TestClient(app) as client:
-        r = client.post('/api/v1/sites', json={'code': ' twr-900 ', 'name': 'Hill Top', 'region': 'Pune', 'tower_type': 'Monopole',
-                                               'height_m': 30, 'latitude': 18.5, 'longitude': 73.8, 'operator': 'Indus', 'address': '', 'notes': ' '})
+        r = _add_site(client,{'code': ' twr-900 ', 'name': 'Hill Top', 'region': 'Pune', 'tower_type': 'Monopole',
+                                               'height_m': 30, 'latitude': 17.384, 'longitude': 78.4673, 'operator': 'Indus', 'address': '', 'notes': ' '})
         assert r.status_code == 201, r.text
         s = r.json(); assert s['code'] == 'TWR-900' and s['address'] is None and s['notes'] is None and s['status'] == 'active'
-        assert client.post('/api/v1/sites', json={'code': 'TWR-900', 'name': 'Dup'}).status_code == 409   # IDs are unique, any case
-        assert client.post('/api/v1/sites', json={'code': 'TWR-901', 'name': 'Bad', 'latitude': 123}).status_code == 422
+        assert _add_site(client,{'code': 'TWR-900', 'name': 'Dup'}).status_code == 409   # IDs are unique, any case
+        assert _add_site(client,{'code': 'TWR-901', 'name': 'Bad', 'latitude': 123}).status_code == 422
         r = client.patch(f"/api/v1/sites/{s['id']}", json={'name': 'Hill Top North', 'status': 'maintenance', 'height_m': 32.5})
         assert r.status_code == 200 and r.json()['name'] == 'Hill Top North' and r.json()['status'] == 'maintenance'
         assert client.patch(f"/api/v1/sites/{s['id']}", json={'status': 'gone'}).status_code == 422
@@ -847,7 +851,7 @@ def test_site_management():
         summary = client.get(f"/api/v1/sites/{s['id']}/inspections-summary").json()
         assert summary[0]['label'] == 'Survey A' and summary[0]['photos'] == 1 and summary[0]['models'] == []
         assert client.delete(f"/api/v1/sites/{s['id']}").status_code == 409   # has an inspection: archive instead
-        empty = client.post('/api/v1/sites', json={'code': 'TWR-902', 'name': 'Empty'}).json()
+        empty = _add_site(client,{'code': 'TWR-902', 'name': 'Empty'}).json()
         assert client.delete(f"/api/v1/sites/{empty['id']}").status_code == 204 and client.get(f"/api/v1/sites/{empty['id']}").status_code == 404
 
 def _synthetic_flight(scale_m=7.5, n=12):
@@ -1265,7 +1269,7 @@ def test_activity_shows_changes_deletions_and_runs(monkeypatch):
             h = {'Authorization': 'Bearer ' + token}; return h, c.get('/api/v1/auth/me', headers=h).json()
         (boss, B), (insp, I) = login('admin'), login('inspector')
         feed = lambda **p: c.get('/api/v1/activity', headers=boss, params=p).json()['events']
-        s = c.post('/api/v1/sites', headers=boss, json={'code': 'ACT-1', 'name': 'Activity', 'height_m': 40}).json(); assert s['created_by'] == B['name']
+        s = _add_site(c,headers=boss,data={'code': 'ACT-1', 'name': 'Activity', 'height_m': 40}).json(); assert s['created_by'] == B['name']
         c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'height_m': 40, 'name': 'Activity'})  # saved without a change: nothing to report
         x = c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'height_m': 45.5}).json(); assert x['updated_by'] == B['name'] and x['updated_at']
         c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'status': 'archived'}); c.patch(f"/api/v1/sites/{s['id']}", headers=boss, json={'status': 'active'})
@@ -1290,7 +1294,7 @@ def test_activity_shows_changes_deletions_and_runs(monkeypatch):
         assert {e['user_id'] for e in feed(user_id=I['id'])} == {I['id']} and {e['kind'] for e in feed(kinds='tower,run')} <= {'tower', 'run'}
         assert feed(before_id=f[0]['id'])[0]['id'] < f[0]['id'] and not feed(since='2100-01-01T00:00:00Z') and feed(until='2100-01-01T00:00:00Z')
         assert c.get('/api/v1/activity', headers=insp).status_code == 403 and c.get('/api/v1/activity', headers=login('manager')[0]).status_code == 200
-        gone = c.post('/api/v1/sites', headers=boss, json={'code': 'ACT-2', 'name': 'Short lived'}).json()['id']; c.delete(f'/api/v1/sites/{gone}', headers=boss)
+        gone = _add_site(c,headers=boss,data={'code': 'ACT-2', 'name': 'Short lived'}).json()['id']; c.delete(f'/api/v1/sites/{gone}', headers=boss)
         assert (feed()[0]['action'], feed()[0]['label']) == ('deleted', 'ACT-2 · Short lived')
 
 def test_training_tells_an_outdated_worker_from_an_offline_one(monkeypatch):
@@ -2280,9 +2284,9 @@ def test_structure_rename_and_retire():
         assert client.patch(f'/api/v1/structures/{t}', json={'label': ''}).status_code == 422
 
 def test_structure_endpoints_roles():
-    from app.auth import minimum_role
-    assert minimum_role('/api/v1/models/27/fit-structures', 'POST') == 'inspector' and minimum_role('/api/v1/structures/3', 'PATCH') == 'inspector'
-    assert minimum_role('/api/v1/models/27/structures', 'GET') == 'viewer' and minimum_role('/api/v1/sites/1/structure-changes.csv', 'GET') == 'viewer'
+    from app.auth import required_permission as need
+    assert need('/api/v1/models/27/fit-structures', 'POST') == 'inspect' and need('/api/v1/structures/3', 'PATCH') == 'inspect'
+    assert need('/api/v1/models/27/structures', 'GET') is None and need('/api/v1/sites/1/structure-changes.csv', 'GET') is None
 
 def test_structure_fit_does_not_depend_on_the_seed():
     """Another survey's photos sit elsewhere, so its seed does too: the measurement must not move with it (false changes)."""
@@ -3091,7 +3095,7 @@ def test_delete_inspection_removes_everything_and_keeps_the_record(monkeypatch):
         def login(role):
             t = c.post('/api/v1/auth/login', json={'email': f'{role}@aeromind.local', 'password': 'AeroMind@123'}).json()['token']; c.cookies.clear(); return {'Authorization': 'Bearer ' + t}
         boss, insp = login('manager'), login('inspector')
-        s = c.post('/api/v1/sites', headers=boss, json={'code': 'DEL-1', 'name': 'Delete test'}).json()['id']
+        s = _add_site(c,headers=boss,data={'code': 'DEL-1', 'name': 'Delete test'}).json()['id']
         new = lambda n: c.post('/api/v1/inspections', headers=boss, json={'site_id': s, 'label': n}).json()['id']
         photo = lambda i, n: c.post(f'/api/v1/inspections/{i}/media', headers=insp, files={'file': (n, b'\xff\xd8\xff\xd9', 'image/jpeg')}).json()
         full, keep, empty = new('Full one'), new('Kept one'), new('Empty one')
@@ -3164,3 +3168,121 @@ def test_delete_tree_stays_inside_the_data_folders(monkeypatch, tmp_path):
     assert not (tmp_path / 'INS-1').exists() and (tmp_path / 'INS-10').is_dir()
     for bad in (tmp_path, tmp_path.parent, tmp_path / 'INS-10' / '..'):
         with pytest.raises(ValueError): storage.delete_tree(bad)
+
+def _gps_jpeg(lat=17.5, lon=78.5, size=(64, 48)):
+    import io
+    from PIL import Image
+    dms = lambda v: (float(int(v)), float(int(v * 60 % 60)), round(v * 3600 % 60, 4))
+    ex = Image.Exif(); ex[0x010F] = 'DJI'; ex[0x0110] = 'M3E'; ex[0x0132] = '2026:12:30 10:00:00'
+    if lat is not None: ex[0x8825] = {1: 'N' if lat >= 0 else 'S', 2: dms(abs(lat)), 3: 'E' if lon >= 0 else 'W', 4: dms(abs(lon))}
+    b = io.BytesIO(); Image.new('RGB', size, (90, 120, 150)).save(b, 'JPEG', exif=ex); return b.getvalue()
+
+def test_a_tower_needs_a_drone_photo_that_places_it():
+    from app import main, site_photo
+    from app.database import SessionLocal
+    from app.models import Site
+    folder = lambda: {p.relative_to(main.ROOT).as_posix() for p in main.ROOT.glob('sites/*/location/*')}
+    with TestClient(app) as c:
+        look = lambda data, name='a.jpg': c.post('/api/v1/sites/photo-location', files={'photo': (name, data, 'image/jpeg')})
+        p = look(_gps_jpeg()).json(); assert abs(p['latitude'] - 17.5) < 1e-5 and abs(p['longitude'] - 78.5) < 1e-5 and p['camera'] == 'DJI M3E' and p['nearby'] == []
+        for data, word in ((_gps_jpeg(None), 'no GPS'), (b'\x89PNG\r\n', 'JPEG'), (_gps_jpeg(0.001, 0.001), 'GPS fix'), (_gps_jpeg(95, 10), 'not valid')):
+            r = look(data); assert r.status_code == 422 and word in r.json()['detail'], r.text
+        # never saved without a usable photo, also when the form is bypassed; nothing stays behind
+        count = lambda: len(c.get('/api/v1/sites').json()); n, before = count(), folder(); fields = {'code': 'PHO-1', 'name': 'Photo tower'}
+        import json as J
+        for r in (c.post('/api/v1/sites', json={**fields, 'latitude': 17.5, 'longitude': 78.5}), c.post('/api/v1/sites', data={'data': J.dumps(fields)}), _add_site(c, fields, photo=_gps_jpeg(None)),
+                  _add_site(c, fields, photo=_gps_jpeg()[:400]), _add_site(c, {**fields, 'latitude': 17.6, 'longitude': 78.5}, photo=_gps_jpeg()), _add_site(c, {**fields, 'latitude': 17.5}, photo=_gps_jpeg()),
+                  _add_site(c, {'code': 'PHO-1'}, photo=_gps_jpeg())):
+            assert r.status_code == 422 and isinstance(r.json()['detail'], str), r.text
+        assert count() == n and folder() == before
+        s = _add_site(c, fields, photo=_gps_jpeg(size=(3000, 2000))).json(); assert (round(s['latitude'], 5), round(s['longitude'], 5)) == (17.5, 78.5)
+        photo, small = c.get('/uploads/' + s['photo_key']), c.get('/uploads/' + site_photo.preview_key(s['photo_key'])); assert photo.status_code == small.status_code == 200 and b'GPS' not in small.content[:20]
+        moved = _add_site(c, {'code': 'PHO-2', 'name': 'Pin moved', 'latitude': 17.501, 'longitude': 78.5}, photo=_gps_jpeg()).json(); assert moved['latitude'] == 17.501  # ~111 m from the drone
+        assert _add_site(c, {'code': 'pho-1', 'name': 'Again'}, photo=_gps_jpeg()).status_code == 409 and len(folder() - before) == 4
+        assert {x['code'] for x in look(_gps_jpeg()).json()['nearby']} == {'PHO-1'}  # PHO-2 is just over 100 m away
+        # moving it: near its photo, or with a new photo
+        url = f"/api/v1/sites/{s['id']}"
+        assert c.patch(url, json={'latitude': 17.5005}).status_code == 200 and c.patch(url, json={'latitude': 18.5}).status_code == 422
+        assert c.patch(url, json={'latitude': None, 'longitude': None}).status_code == 422 and c.patch(url, json={'longitude': None}).status_code == 422
+        r = c.put(url + '/location-photo', files={'photo': ('b.jpg', _gps_jpeg(-33.9, 151.2), 'image/jpeg')}).json(); assert round(r['latitude'], 4) == -33.9 and r['photo_key'] != s['photo_key']
+        assert not (main.ROOT / s['photo_key']).exists() and (main.ROOT / r['photo_key']).is_file()
+        assert c.put(url + '/location-photo', files={'photo': ('b.jpg', _gps_jpeg(None), 'image/jpeg')}).status_code == 422 and (main.ROOT / r['photo_key']).is_file()
+        # a tower from before photos were required can still be edited, and placed by hand
+        with SessionLocal() as db: old = Site(code='PHO-OLD', name='Older'); db.add(old); db.commit(); oid = old.id
+        assert c.patch(f'/api/v1/sites/{oid}', json={'name': 'Older one', 'latitude': None, 'longitude': None}).status_code == 200
+        assert c.patch(f'/api/v1/sites/{oid}', json={'latitude': 10, 'longitude': 20}).status_code == 200
+        for i in (s['id'], moved['id']): assert c.delete(f'/api/v1/sites/{i}').status_code == 204
+        assert folder() == before
+
+def test_overview_shows_one_tower_in_the_card_and_on_the_map():
+    with TestClient(app) as c:
+        a, b = (_add_site(c, {'code': n, 'name': n}).json() for n in ('OVW-1', 'OVW-2'))
+        new = lambda s, n: c.post('/api/v1/inspections', json={'site_id': s['id'], 'label': n}).json()['id']
+        ov = lambda **p: c.get('/api/v1/overview', params=p).json()
+        assert ov(site_id=a['id'])['latest'] is None and ov(site_id=a['id'])['latest_for'] == a['id']
+        first, second = new(a, 'A survey'), new(b, 'B survey')
+        o = ov(); assert o['latest']['id'] == second and o['latest_for'] is None  # the newest, also before it has files
+        for o, s, i in ((o, b, second), (ov(site_id=a['id']), a, first)):
+            row = next(x for x in o['sites'] if x['id'] == s['id']); site = o['latest']['site']
+            assert o['latest']['id'] == i == row['last_inspection']['id'] and {k: row[k] for k in site} == site and site['latitude'] is not None
+        c.patch(f"/api/v1/sites/{b['id']}", json={'latitude': 17.3845}); assert ov()['latest']['site']['latitude'] == 17.3845
+        c.patch(f"/api/v1/sites/{b['id']}", json={'status': 'archived'}); assert ov()['latest']['id'] == first
+        c.delete(f'/api/v1/inspections/{first}'); assert ov(site_id=a['id'])['latest'] is None
+
+def test_admin_manages_users_and_their_permissions(monkeypatch):
+    monkeypatch.setenv('AUTH_DISABLED', 'false')
+    with TestClient(app) as c:
+        def login(email, pw='AeroMind@123'):
+            r = c.post('/api/v1/auth/login', json={'email': email, 'password': pw}); c.cookies.clear(); return {'Authorization': 'Bearer ' + r.json()['token']} if r.status_code == 200 else None
+        boss, mgr = login('admin@aeromind.local'), login('manager@aeromind.local'); me = c.get('/api/v1/auth/me', headers=boss).json(); pw = 'SafePassword1!'
+        assert set(me['permissions']) == {'inspect', 'manage', 'delete', 'train', 'activity'}
+        make = lambda h=boss, **k: c.post('/api/v1/users', headers=h, json={'email': 'pat@example.com', 'name': 'Pat', 'role': 'viewer', 'password': pw, **k})
+        assert make(mgr).status_code == 403 and make(permissions=['fly']).status_code == 422 and make(email='nope').status_code == 422 and make(role='boss').status_code == 422
+        u = make().json(); url = f"/api/v1/users/{u['id']}"; edit = lambda h=boss, **k: c.patch(url, headers=h, json=k)
+        assert u['permissions'] == [] and not u['custom_permissions'] and make(email='PAT@example.com').status_code == 409
+        for r in (c.get('/api/v1/users', headers=mgr), c.get('/api/v1/users/permissions', headers=mgr), edit(mgr, name='X y'), c.delete(url, headers=mgr)): assert r.status_code == 403
+        pat = login('pat@example.com', pw); inspection = lambda: c.post('/api/v1/inspections', headers=pat, json={'site_id': 1, 'label': 'By Pat'})
+        assert inspection().status_code == 403 and c.get('/api/v1/activity', headers=pat).status_code == 403
+        # one person's own permissions, at once and nothing more than chosen
+        x = edit(permissions=['manage', 'activity']).json(); assert x['permissions'] == ['manage', 'activity'] and x['custom_permissions'] and x['role'] == 'viewer'
+        i = inspection(); assert i.status_code == 201 and c.get('/api/v1/activity', headers=pat).status_code == 200
+        r = c.delete(f"/api/v1/inspections/{i.json()['id']}", headers=pat); assert r.status_code == 403 and 'permission' in r.json()['detail']
+        assert c.post('/api/v1/training/runs', headers=pat, json={'source_model': 'x'}).status_code == 403 and c.get('/api/v1/users', headers=pat).status_code == 403
+        assert c.post(f"/api/v1/inspections/{i.json()['id']}/media", headers=pat, files={'file': ('a.jpg', b'\xff\xd8\xff\xd9', 'image/jpeg')}).status_code == 403
+        assert edit(permissions=[]).json()['custom_permissions'] is False  # exactly the role's own
+        assert edit(role='manager', permissions=['inspect']).json()['permissions'] == ['inspect'] and edit(role='inspector').json()['custom_permissions'] is False
+        # details
+        x = edit(name=' Pat Lee ', email=' Pat.Lee@Example.com ').json(); assert (x['name'], x['email']) == ('Pat Lee', 'pat.lee@example.com')
+        assert edit(email='ADMIN@aeromind.local').status_code == 409 and login('pat@example.com', pw) is None and login('pat.lee@example.com', pw)
+        # off, on again, new password: earlier sign-ins stay ended
+        assert edit(active=False).json()['active'] is False and login('pat.lee@example.com', pw) is None and edit(active=True).json()['active']
+        assert c.get('/api/v1/auth/me', headers=pat).status_code == 401
+        pat = login('pat.lee@example.com', pw); edit(password='AnotherSafe2!'); assert c.get('/api/v1/auth/me', headers=pat).status_code == 401 and login('pat.lee@example.com', pw) is None
+        # the administrator cannot lock everyone out
+        mine = f"/api/v1/users/{me['id']}"; assert c.delete(mine, headers=boss).status_code == 409
+        for k in ({'role': 'viewer'}, {'active': False}): assert c.patch(mine, headers=boss, json=k).status_code == 409
+        pat = login('pat.lee@example.com', 'AnotherSafe2!'); assert c.delete(url, headers=boss).status_code == 204 and c.delete(url, headers=boss).status_code == 404
+        assert c.get('/api/v1/auth/me', headers=pat).status_code == 401 and login('pat.lee@example.com', 'AnotherSafe2!') is None
+        # the record: who changed what, without passwords or addresses; the deleted person's work keeps their name
+        f = c.get('/api/v1/activity', headers=boss, params={'kinds': 'user'}).json()['events']; f = [e for e in f if e['label'] in ('Pat', 'Pat Lee')]
+        assert (f[0]['action'], f[0]['user_name'], f[-1]['action']) == ('deleted', me['name'], 'created') and any('Password reset' in (e['changes'] or []) for e in f)
+        assert '@' not in str(f) and 'AnotherSafe' not in str(f)
+        assert next(x for x in c.get('/api/v1/inspections', headers=boss).json() if x['id'] == i.json()['id'])['created_by'] == 'Pat'
+
+def test_a_tower_without_location_is_placed_from_its_photos():
+    from app.database import SessionLocal
+    from app.models import Site
+    with TestClient(app) as c:
+        def tower(code, photos):
+            with SessionLocal() as db: s = Site(code=code, name=code); db.add(s); db.commit(); sid = s.id
+            i = c.post('/api/v1/inspections', json={'site_id': sid, 'label': 'Survey'}).json()['id']
+            for n, p in enumerate(photos): assert c.post(f'/api/v1/inspections/{i}/media', files={'file': (f'{n}.jpg', p, 'image/jpeg')}).status_code == 201
+            return sid, lambda: c.post(f'/api/v1/sites/{sid}/locate-from-photos')
+        # round the tower, with one photo without GPS and one from the drive there
+        around = [_gps_jpeg(20 + a, 77 + b) for a, b in ((.0003, 0), (-.0003, 0), (0, .0003), (0, -.0003), (0, 0))]
+        sid, place = tower('LFP-1', around + [_gps_jpeg(None), _gps_jpeg(20.5, 77.5)])
+        r = place(); assert r.status_code == 200 and r.json()['photos_used'] == 5 and abs(r.json()['latitude'] - 20) < 2e-5 and abs(r.json()['longitude'] - 77) < 2e-5
+        assert place().status_code == 409  # never moves a tower that has a location
+        row = next(s for s in c.get('/api/v1/overview').json()['sites'] if s['id'] == sid); assert row['latitude'] == r.json()['latitude']
+        for code, photos in (('LFP-2', []), ('LFP-3', [_gps_jpeg(None)]), ('LFP-4', [_gps_jpeg(10, 70), _gps_jpeg(20, 77)])):
+            sid, place = tower(code, photos); assert place().status_code == 422 and c.get('/api/v1/sites').json() and next(s for s in c.get('/api/v1/sites').json() if s['id'] == sid)['latitude'] is None

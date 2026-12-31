@@ -71,3 +71,13 @@
 .up-seg button.on{background:#1769aa;color:#fff;box-shadow:0 1px 3px rgba(23,105,170,.35)}
 .up-seg button:disabled{cursor:default;opacity:.6}
 .up-type-note{color:#7b8d9b;font-size:11.5px}
+
+/* uploads go on in the background: progress in the top bar, and those of other inspections on the upload page */
+.up-pill{position:relative;overflow:hidden;display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 13px;border:1px solid #bcd8ec;border-radius:9px;background:#eef6fd;color:#1769aa;font-size:12px;font-weight:600;white-space:nowrap}
+.up-pill:hover{background:#e2f0fb}.up-pill>i{position:absolute;left:0;bottom:0;height:3px;background:#1769aa;transition:width .25s}
+.up-pill.failed{border-color:#efc1ba;background:#fdf0ee;color:#a93d31}
+.up-others{display:flex;flex-direction:column;gap:10px;margin-bottom:0}.up-others h3{margin:0;font-size:14px}
+.up-progress-head b small{display:block;margin-top:2px;font-size:11.5px;font-weight:400;color:#5f7287}.up-progress-head b svg{vertical-align:-2px}
+.up-progress-foot .up-row{align-items:center}
+.up-msg .text-btn{white-space:nowrap}
+@media(max-width:900px){.up-pill span{display:none}}

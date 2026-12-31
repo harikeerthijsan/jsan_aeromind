@@ -15,4 +15,5 @@ import './upload.css';
 import './training.css';
 import './photoview.css';
 import './people.css';
+import './users.css';
 import './style.css';

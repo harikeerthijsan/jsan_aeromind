@@ -1,10 +1,15 @@
 export const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? 'http://localhost:8000' : '');  // production build: same origin as the page
 export type AuthRole='viewer'|'inspector'|'manager'|'admin';
-export type AuthUser={id:number;email:string;name:string;role:AuthRole;active:boolean;created_at:string;last_login:string|null};
+export type AuthUser={id:number;email:string;name:string;role:AuthRole;active:boolean;created_at:string;last_login:string|null;permissions:Permission[];custom_permissions:boolean};
+export type Permission='inspect'|'manage'|'delete'|'train'|'activity';
+/** null: anyone signed in; 'admin': administrators only. The server checks the same (backend app/auth.py). */
+export const can=(u:AuthUser,need:Permission|'admin'|null)=>need===null||u.role==='admin'||(need!=='admin'&&u.permissions.includes(need));
 const TOKEN_KEY='aeromind_session';
 export const getAuthToken=()=>localStorage.getItem(TOKEN_KEY);
 export function setAuthToken(token:string|null){if(token)localStorage.setItem(TOKEN_KEY,token);else localStorage.removeItem(TOKEN_KEY)}
-export type Site={id:number;code:string;name:string;region:string;tower_type:string;height_m:number|null;status:string;latitude?:number|null;longitude?:number|null;operator?:string|null;address?:string|null;notes?:string|null;created_at?:string|null;created_by?:string|null;updated_by?:string|null;updated_at?:string|null};
+export type Site={id:number;code:string;name:string;region:string;tower_type:string;height_m:number|null;status:string;latitude?:number|null;longitude?:number|null;operator?:string|null;address?:string|null;notes?:string|null;photo_key?:string|null;photo_latitude?:number|null;photo_longitude?:number|null;created_at?:string|null;created_by?:string|null;updated_by?:string|null;updated_at?:string|null};
+/** The small copy of the drone photo that placed the tower. */
+export const sitePhoto=(s:{photo_key?:string|null})=>s.photo_key?`${API}/uploads/${s.photo_key.replace(/\.jpg$/,'.preview.jpg')}`:'';
 export type Inspection={id:number;site_id:number;label:string;status:string;created_at:string;tower_type?:string|null;created_by?:string|null;inspected_by?:string|null;uploads?:{name:string|null;files:number}[];qc?:QcSummary};  // tower_type: the detection model (lattice / monopole)
 export type Asset={id:number;site_id:number;code:string;category:string;condition:string;identity_status:string;localization_status:string;x:number|null;y:number|null;z:number|null;description:string};
 export type QcSummary={status:'not_started'|'in_progress'|'done';approved:number;images:number;videos_waiting:number;reviewers:{name:string|null;images:number;last_at:string}[];last_at:string|null};

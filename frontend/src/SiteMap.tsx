@@ -30,30 +30,43 @@ const towerSvg=`<svg viewBox="0 0 44 58" aria-hidden="true">
  <g class="st-tower-depth"><path d="M9 52 15 48M29 54l6-5M12 42l5-4M27 44l5-4M15 32l4-4M25 34l5-5M17 22l4-3M23 24l5-4"/></g>
  <path class="st-tower-platform" d="M15 18.5 20 16l10 1.5-5 3Z"/><path class="st-tower-mast" d="M21.3 6V1.5h1.5V6"/><circle class="st-tower-beacon" cx="22.05" cy="1.7" r="1.8"/>
  </svg>`;
-const pinIcon=(s:MapSite,on:boolean)=>L.divIcon({className:'st-pin st-tower-pin'+(on?' on':''),iconSize:[44,58],iconAnchor:[22,53],
- html:`<span class="st-tower ${esc(s.status)}">${towerSvg}</span><b>${esc(s.code)}</b>`});
+const pinIcon=(s:MapSite,on:boolean,n=1)=>L.divIcon({className:'st-pin st-tower-pin'+(on?' on':''),iconSize:[44,58],iconAnchor:[22,53],
+ html:`<span class="st-tower ${esc(s.status)}">${towerSvg}</span>${n>1?`<i class="st-count">${n}</i>`:''}<b>${esc(s.code)}${n>1?` +${n-1}`:''}</b>`});
 
-/** Every tower with coordinates; clicking one calls onSelect (the page opens its detail panel). When focusId changes the
- * map zooms in on that tower, or back out to all towers if it has no location. */
-export function SitesMap({sites,selectedId,focusId=null,onSelect}:{sites:MapSite[];selectedId:number|null;focusId?:number|null;onSelect:(id:number)=>void}){
+/** Every tower with coordinates; clicking one calls onSelect (the page opens its detail panel). Towers too close together to
+ * tell apart at this zoom share one pin with their number: clicking it zooms in until each has its own. When focusKey changes
+ * the map zooms in on tower focusId, or back out to all towers if there is none or it has no location. */
+const GROUP_PX=26,SPREAD_ZOOM=18;
+export function SitesMap({sites,selectedId,focusId=null,focusKey=0,onSelect}:{sites:MapSite[];selectedId:number|null;focusId?:number|null;focusKey?:number;onSelect:(id:number)=>void}){
  const {el,map,ready}=useMap(),layer=useRef<L.LayerGroup|null>(null),fitted=useRef('');
  const fit=()=>{const m=map.current,pts=sites.filter(located).map(s=>[s.latitude!,s.longitude!] as L.LatLngTuple);if(!m)return;
-  if(pts.length>1)m.fitBounds(pts,{padding:[50,50],maxZoom:14});else if(pts.length===1)m.setView(pts[0],13);else m.setView(HOME,HOME_ZOOM)};
+  if(pts.length>1)m.fitBounds(pts,{padding:[50,50],maxZoom:17});else if(pts.length===1)m.setView(pts[0],13);else m.setView(HOME,HOME_ZOOM)};
+ const draw=()=>{const m=map.current;if(!m)return;
+  layer.current?.remove();const g=L.layerGroup().addTo(m);layer.current=g;const z=m.getZoom();
+  const groups:{at:L.Point;sites:MapSite[]}[]=[];
+  for(const s of sites.filter(located).sort((a,b)=>Number(b.id===selectedId)-Number(a.id===selectedId))){
+   const at=m.project([s.latitude!,s.longitude!],z),near=groups.find(x=>x.at.distanceTo(at)<GROUP_PX);if(near)near.sites.push(s);else groups.push({at,sites:[s]})}
+  const tower=(s:MapSite,at:L.LatLngExpression)=>L.marker(at,{icon:pinIcon(s,s.id===selectedId),riseOnHover:true,zIndexOffset:s.id===selectedId?1000:0,keyboard:true,title:`${s.code} · ${s.name}`})
+   .bindTooltip(`<b>${esc(s.code)}</b> · ${esc(s.name)}`,{direction:'top',offset:[0,-45]}).on('click',()=>onSelect(s.id)).addTo(g);
+  for(const {at,sites:l} of groups){const n=l.length;
+   if(n===1)tower(l[0],[l[0].latitude!,l[0].longitude!]);
+   else if(z>=SPREAD_ZOOM)l.forEach((s,i)=>{const a=2*Math.PI*i/n,r=Math.max(34,n*9);tower(s,m.unproject(at.add([Math.cos(a)*r,Math.sin(a)*r]),z))});  // same spot: side by side
+   else L.marker([l[0].latitude!,l[0].longitude!],{icon:pinIcon(l[0],l[0].id===selectedId,n),zIndexOffset:500,keyboard:true,title:`${n} towers: ${l.map(s=>s.code).join(', ')}`})
+    .bindTooltip(`<b>${n} towers here</b><br>${l.slice(0,8).map(s=>`${esc(s.code)} · ${esc(s.name)}`).join('<br>')}${n>8?`<br>and ${n-8} more`:''}`,{direction:'top',offset:[0,-45]})
+    .on('click',()=>{const b=L.latLngBounds(l.map(s=>[s.latitude!,s.longitude!] as L.LatLngTuple));m.setView(b.getCenter(),Math.min(SPREAD_ZOOM,Math.max(z+2,m.getBoundsZoom(b,false,L.point(120,120)))))}).addTo(g)}
+  declutter()};
+ const latest=useRef(draw);latest.current=draw;
  useEffect(()=>{const m=map.current;if(!m||!ready)return;
-  layer.current?.remove();const g=L.layerGroup().addTo(m);layer.current=g;
-  for(const s of sites.filter(located))
-   L.marker([s.latitude!,s.longitude!],{icon:pinIcon(s,s.id===selectedId),riseOnHover:true,zIndexOffset:s.id===selectedId?1000:0,keyboard:true,title:`${s.code} · ${s.name}`})
-    .bindTooltip(`<b>${esc(s.code)}</b> · ${esc(s.name)}`,{direction:'top',offset:[0,-45]}).on('click',()=>onSelect(s.id)).addTo(g);
   const key=sites.filter(located).map(s=>`${s.id}:${s.latitude},${s.longitude}`).join('|');
   if(key!==fitted.current){fitted.current=key;fit()}  // re-fit only when the set of locations changes, not on selection
-  declutter();
+  draw();
  },[sites,selectedId,ready]);
- useEffect(()=>{const m=map.current;if(!m||!ready||focusId==null)return;  // after the fit above, so a tower picked early still wins
+ useEffect(()=>{const m=map.current;if(!m||!ready||!focusKey)return;  // after the fit above, so a tower picked early still wins
   const s=sites.find(x=>x.id===focusId);
   if(!s||!located(s)){fit();return}
   const to:L.LatLngTuple=[s.latitude!,s.longitude!];
   if(matchMedia('(prefers-reduced-motion: reduce)').matches)m.setView(to,FOCUS_ZOOM,{animate:false});else m.flyTo(to,FOCUS_ZOOM,{duration:1.2});
- },[focusId,ready]);
+ },[focusKey,ready]);
  // nearby towers' ID labels would overlap at low zoom: hide a label that collides with one already shown (selected first);
  // the pin stays and its name shows on hover. Zooming in brings the labels back.
  const declutter=()=>{const el0=el.current;if(!el0)return;const shown:DOMRect[]=[];
@@ -61,9 +74,9 @@ export function SitesMap({sites,selectedId,focusId=null,onSelect}:{sites:MapSite
   for(const b of labels){b.style.visibility='';const r=b.getBoundingClientRect();
    const hit=shown.some(o=>r.left<o.right+4&&r.right>o.left-4&&r.top<o.bottom+2&&r.bottom>o.top-2);
    if(hit)b.style.visibility='hidden';else shown.push(r)}};
- useEffect(()=>{const m=map.current;if(!m||!ready)return;m.on('zoomend moveend',declutter);return()=>{m.off('zoomend moveend',declutter)}},[ready]);
+ useEffect(()=>{const m=map.current;if(!m||!ready)return;const redraw=()=>latest.current();m.on('zoomend',redraw);m.on('moveend',declutter);return()=>{m.off('zoomend',redraw);m.off('moveend',declutter)}},[ready]);
  return <div className="st-map-wrap"><div ref={el} className="st-map"/>
-  <button type="button" className="st-map-btn" title="Show all towers" onClick={fit}><Maximize2 size={15}/></button>
+  <button type="button" className="st-map-btn st-map-all" title="Show all towers on the map" onClick={fit}><Maximize2 size={14}/>All towers</button>
   <div className="st-map-legend">{['active','maintenance','decommissioned','archived'].map(s=><span key={s}><i className={s}/>{s[0].toUpperCase()+s.slice(1)}</span>)}</div>
  </div>;
 }

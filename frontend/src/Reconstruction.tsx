@@ -313,7 +313,7 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
     <div><b>#{m.id} · {m.quality.source==='pointcloud'?'point cloud':m.dense?'dense':'sparse'}{m.quality.source_model?` (from #${m.quality.source_model})`:''}</b><small>{m.status==='completed'?(m.quality.source==='pointcloud'?`${fmt(m.quality.dense_points)} pts · ${m.quality.registered_images?`${m.quality.registered_images} photos aligned`:'no photos aligned'}`:`${m.quality.registered_images}/${m.quality.images_total} images · ${fmt(m.dense?m.quality.dense_points:m.quality.sparse_points)} pts`):m.status==='failed'?(m.quality.error||'failed').slice(0,60):m.status}</small></div></button>)}
    {!models.length&&<p className="muted">No 3D models yet for this inspection.</p>}
    <h4>Point cloud</h4>
-   <PointCloudPanel compact inspectionId={inspection?.id??null} inspectionLabel={inspection?.label} onBuilt={onChanged}/>
+   <PointCloudPanel siteId={inspection?.site_id??0} compact inspectionId={inspection?.id??null} inspectionLabel={inspection?.label} onBuilt={onChanged}/>
   </div>
   <div className="viewer-middle"><div className="viewer-toolbar ann-toolbar">
     <div className="ann-tools ann-title"><select aria-label="Inspection" title="Inspection" value={inspection?.id??''} onChange={e=>{setInspectionId(+e.target.value);setSelected(null)}} style={{background:'transparent',color:'inherit',border:'1px solid #2d5878',borderRadius:6,padding:'2px 6px',fontSize:12,fontWeight:600,maxWidth:260}}>
