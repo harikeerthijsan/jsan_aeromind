@@ -3351,3 +3351,18 @@ def test_a_video_build_contains_the_frames_detection_looked_at(tmp_path):
         v2 = tmp_path / 'second.mp4'; v2.write_bytes(v.read_bytes()); work = tmp_path / 'w9'; work.mkdir(); img, n = rc.prepare_images(work, [], [v, v2], work / 'log')
         assert n == 8 and {p.parent.name: len(list(p.parent.iterdir())) for p in img.rglob('*.jpg')} == {'abc_DJI': 4, 'second': 4} and all(int(p.stem) in numbers for p in img.rglob('*.jpg'))
     finally: rc.MAX_IMAGES = old
+
+def test_uploaded_files_belong_to_one_inspection_of_one_tower():
+    with TestClient(app) as c:
+        ins = []
+        for code in ('VIS-1', 'VIS-1', 'VIS-2'):  # two inspections of one tower, one of another
+            s = next((x for x in c.get('/api/v1/sites').json() if x['code'] == code), None) or _add_site(c, {'code': code, 'name': code}).json()
+            i = c.post('/api/v1/inspections', json={'site_id': s['id'], 'label': code}).json()['id']; ins.append(i)
+            m = c.post(f'/api/v1/inspections/{i}/media', files={'file': (f'photo-{i}.jpg', _drone_jpeg(1), 'image/jpeg')}).json()
+            p = c.post(f'/api/v1/inspections/{i}/pointclouds', files={'file': (f'cloud-{i}.xyz', b'0 0 0\n1 1 1\n', 'text/plain')}); assert p.status_code in (200, 201), p.text
+        files = {i: c.get(f'/api/v1/inspections/{i}/media').json() for i in ins}
+        for i in ins:
+            assert [x['filename'] for x in files[i]] == [f'photo-{i}.jpg'] and all(x['inspection_id'] == i for x in files[i])
+            assert [x['filename'] for x in c.get(f'/api/v1/inspections/{i}/pointclouds').json()] == [f'cloud-{i}.xyz']
+        # another inspection's file cannot be deleted from here either
+        c.post(f'/api/v1/inspections/{ins[0]}/media/delete', json={'media_ids': [files[ins[2]][0]['id']]}); assert len(c.get(f'/api/v1/inspections/{ins[2]}/media').json()) == 1

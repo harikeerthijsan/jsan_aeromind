@@ -15,7 +15,7 @@ export default function UploadStatus({u,named,go,onOpen}:{u:Upload;named?:boolea
  return <div className="up-progress">
   <div className="up-progress-head"><b>{u.state==='cancelling'?'Cancelling…':u.state==='waiting'?<><Clock size={13}/> Waiting for the upload before it</>:`Uploading ${n} file${n===1?'':'s'}`}{named&&<small>{u.title}</small>}</b><strong>{pct}%</strong></div>
   <div className="up-bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`Upload ${u.title}`}><i style={{width:pct+'%'}}/></div>
-  <div className="up-progress-file"><span>{u.active.slice(0,2).join(', ')}{u.active.length>2?` +${u.active.length-2}`:''}</span><small>{mb(u.sent)} / {mb(u.bytes)}</small></div>
+  <div className="up-progress-file"><span>{!named&&<>{u.active.slice(0,2).join(', ')}{u.active.length>2?` +${u.active.length-2}`:''}</>}</span><small>{mb(u.sent)} / {mb(u.bytes)}</small></div>
   <div className="up-progress-foot"><small>{u.done} uploaded · {n-u.done} to go</small><div className="up-row">{open}
    <button type="button" className="btn outline up-cancel" disabled={u.state==='cancelling'} onClick={()=>uploads.cancel(u.id)}><X size={14}/>Cancel upload</button></div></div>
   {!named&&<small className="muted">You can open other pages: the upload continues. Keep this browser tab open until it is finished. Cancelling removes the files of this batch that were already uploaded.</small>}</div>;

@@ -293,7 +293,7 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
   Promise.all([request<Model3D[]>(`/api/v1/inspections/${inspection.id}/models`),request<Media[]>(`/api/v1/inspections/${inspection.id}/media`),request<Plan>(`/api/v1/inspections/${inspection.id}/reconstruction-plan`)]).then(([m,me,p])=>{if(live){setModels(m);setMedia(me);setPlan(p)}}).catch(e=>live&&setError(String(e)));return()=>{live=false}},
   [inspection?.id,recJobs.map(j=>j.id+j.status).join(),uploaded]);
  useEffect(()=>uploads.onFinished(()=>setUploaded(n=>n+1)),[]);  // a background upload can add photos or videos while this page is open
- useEffect(()=>{setPlan(null);setChoice('auto')},[inspection?.id]);
+ useEffect(()=>{setPlan(null);setChoice('auto');setModels([]);setMedia([]);setError('')},[inspection?.id]);  // nothing of the inspection before stays
  useEffect(()=>{const h=()=>setFull(!!document.fullscreenElement);document.addEventListener('fullscreenchange',h);return()=>document.removeEventListener('fullscreenchange',h)},[]);
  const done=models.filter(m=>m.status==='completed'),model=models.find(m=>m.id===selected&&m.status==='completed')||done[0],q=model?.quality||{};
  const photos=media.filter(m=>m.parent_media_id==null&&m.content_type.startsWith('image/')).length,videos=media.filter(m=>m.content_type.startsWith('video/')).length;

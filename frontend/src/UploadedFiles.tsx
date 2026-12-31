@@ -9,7 +9,7 @@ const SHOW=300;
 const size=(n:number)=>n>=1e9?`${(n/1e9).toFixed(2)} GB`:n>=1e6?`${(n/1e6).toFixed(1)} MB`:`${Math.max(1,Math.round(n/1e3))} kB`;
 type Result={deleted:number;frames:number;detections:number;reviews:number;approved_boxes:number;models_affected:number};
 
-export default function UploadedFiles({inspectionId,media,onChanged,disabled}:{inspectionId:number;media:Media[];onChanged:()=>void;disabled?:boolean}){
+export default function UploadedFiles({inspectionId,place,loading,media,onChanged,disabled}:{inspectionId:number;place:string;loading:boolean;media:Media[];onChanged:()=>void;disabled?:boolean}){
  const [open,setOpen]=useState(false),[q,setQ]=useState(''),[sel,setSel]=useState<Set<number>>(new Set()),[busy,setBusy]=useState(false);
  const [msg,setMsg]=useState<{ok:boolean;text:string}|null>(null);
  const top=useMemo(()=>media.filter(m=>m.parent_media_id==null).sort((a,b)=>a.filename.localeCompare(b.filename,undefined,{numeric:true})),[media]);
@@ -29,10 +29,10 @@ export default function UploadedFiles({inspectionId,media,onChanged,disabled}:{i
     +(r.models_affected?` ${r.models_affected} 3D model${r.models_affected===1?' was':'s were'} built with them: rebuild before placing 3D boxes.`:'')});
    toast.success(`Deleted ${r.deleted} file${r.deleted===1?'':'s'}`);setSel(new Set());onChanged()}
   catch(e){setMsg({ok:false,text:String((e as Error).message||e)});toast.error('Could not delete the files',e)}finally{setBusy(false)}}
- if(!top.length&&!msg)return null;  // keep the result in view after deleting everything
+ if(!top.length&&!msg)return <div className="up-files up-files-none"><b>Uploaded files</b> <span>{place}</span><small>{loading?'Loading…':'No photos or videos uploaded for this inspection yet.'}</small></div>;  // after deleting everything the result stays in view
  return <div className="up-files">
   <button type="button" className="up-files-head" onClick={()=>setOpen(o=>!o)}>{open?<ChevronDown size={15}/>:<ChevronRight size={15}/>}
-   <b>Uploaded files</b><small>{top.length} file{top.length===1?'':'s'} · {size(top.reduce((a,m)=>a+m.size_bytes,0))} · delete files uploaded by mistake</small></button>
+   <b>Uploaded files</b><span className="up-files-place" title={place}>{place}</span><small>{top.length} file{top.length===1?'':'s'} · {size(top.reduce((a,m)=>a+m.size_bytes,0))} · delete files uploaded by mistake</small></button>
   {open&&<div className="up-files-body">
    <div className="up-files-tools">
     <label className="up-files-search"><Search size={14}/><input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search file names"/></label>

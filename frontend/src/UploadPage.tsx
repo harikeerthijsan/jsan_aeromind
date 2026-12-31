@@ -1,4 +1,4 @@
-import {useEffect,useMemo,useState} from 'react';
+import {useEffect,useMemo,useRef,useState} from 'react';
 import {AlertTriangle,ArrowRight,Box,CheckCircle2,Cpu,FileBox,Film,Image as ImageIcon,Plus,UploadCloud,X} from 'lucide-react';
 import {Inspection,Media,Site,json,request} from './api';import {Upload,isActive,uploads,useUploads} from './uploads';import UploadStatus from './UploadStatus';import {toast} from './toast';
 import PointCloudPanel,{PointCloudFile,buildFromPointCloud} from './PointCloudPanel';
@@ -17,14 +17,18 @@ function Step({n,title,hint,done,children}:{n:number;title:string;hint:string;do
 export default function UploadPage({site,inspections,go,onChanged,focusId,onFocused,onOpen}:{site?:Site;inspections:Inspection[];go:(page:string)=>void;onChanged:()=>unknown;focusId:number|null;onFocused:()=>void;onOpen:(u:Upload)=>void}){
  const mine=useMemo(()=>inspections.filter(i=>i.site_id===site?.id).sort((a,b)=>b.id-a.id),[inspections,site?.id]);
  const [inspectionId,setInspectionId]=useState<number|null>(null),[creating,setCreating]=useState(false);
- const [media,setMedia]=useState<Media[]>([]),[clouds,setClouds]=useState<PointCloudFile[]>([]);
+ const [loaded,setLoaded]=useState<{id:number;files:Media[]}|null>(null),[clouds,setClouds]=useState<PointCloudFile[]>([]);
  const [msg,setMsg]=useState<Msg>(null),[busy,setBusy]=useState(''),[drag,setDrag]=useState(false);
  const [auto,setAuto]=useState(()=>{try{return localStorage.getItem('aeromind.upload.auto')!=='false'}catch{return true}});
  const all=useUploads();
  const inspection=mine.find(i=>i.id===inspectionId)||mine[0];
  useEffect(()=>{setInspectionId((mine.find(i=>all.some(u=>u.inspectionId===i.id&&isActive(u)))||mine[0])?.id??null);setMsg(null)},[site?.id,mine.length]);
  useEffect(()=>{if(focusId!=null&&mine.some(i=>i.id===focusId)){setInspectionId(focusId);onFocused()}},[focusId,mine]);  // opened from the upload shown in the top bar
- const loadMedia=()=>{if(inspection)request<Media[]>(`/api/v1/inspections/${inspection.id}/media`).then(setMedia).catch(()=>setMedia([]));else setMedia([])};
+ // files are kept with the inspection they belong to: another tower's are never shown, not even while the new list loads or
+ // when an answer for the inspection before arrives late
+ const shownId=useRef(inspection?.id);shownId.current=inspection?.id;
+ const loadMedia=()=>{const id=inspection?.id;if(id)request<Media[]>(`/api/v1/inspections/${id}/media`).then(files=>{if(shownId.current===id)setLoaded({id,files})}).catch(e=>{if(shownId.current===id){setLoaded({id,files:[]});toast.error('Could not load the uploaded files',e)}})};
+ const ready=!!inspection&&loaded?.id===inspection.id,media=ready?loaded!.files:[];
  const current=all.find(u=>u.kind==='media'&&u.inspectionId===inspection?.id),uploading=!!current&&isActive(current),others=all.filter(u=>u.inspectionId!==inspection?.id);
  useEffect(()=>{loadMedia()},[inspection?.id,uploading]);
  const top=media.filter(m=>m.parent_media_id==null),photos=top.filter(m=>m.content_type.startsWith('image/')).length,videos=top.filter(m=>m.content_type.startsWith('video/')).length;
@@ -76,7 +80,7 @@ export default function UploadPage({site,inspections,go,onChanged,focusId,onFocu
     {current&&!uploading&&<UploadStatus u={current} go={go}/>}
     <label className="up-check"><input type="checkbox" checked={auto} disabled={uploading} onChange={e=>{setAuto(e.target.checked);try{localStorage.setItem('aeromind.upload.auto',String(e.target.checked))}catch{/* private mode */}}}/>
      <span><b>Run detection automatically after the upload</b><small>Only the newly uploaded files are processed{uploading?`. This upload: ${current.detect?'yes':'no'}`:''}.</small></span></label>
-    {inspection&&<UploadedFiles inspectionId={inspection.id} media={media} disabled={uploading} onChanged={()=>{loadMedia();onChanged()}}/>}
+    {inspection&&site&&<UploadedFiles key={inspection.id} inspectionId={inspection.id} place={`${site.code} · INS-${String(inspection.id).padStart(4,'0')} ${inspection.label}`} loading={!ready} media={media} disabled={uploading} onChanged={()=>{loadMedia();onChanged()}}/>}
    </Step>
 
    <Step n={2} title="Point cloud (optional)" hint="A LiDAR scan or a point cloud from other software replaces the slow photo reconstruction" done={cloudFiles.length>0}>

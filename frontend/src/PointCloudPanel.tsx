@@ -19,9 +19,10 @@ export default function PointCloudPanel({siteId,inspectionId,inspectionLabel,onB
  const [files,setFiles]=useState<PointCloudFile[]>([]),[busy,setBusy]=useState(''),[error,setError]=useState(''),[note,setNote]=useState('');
  const upload=useUploads().find(u=>u.kind==='pointcloud'&&u.inspectionId===inspectionId),uploading=!!upload&&isActive(upload);
  const changed=useRef(onFilesChange);changed.current=onFilesChange;
- const load=()=>{if(!inspectionId)return;request<PointCloudFile[]>(`/api/v1/inspections/${inspectionId}/pointclouds`).then(f=>{setFiles(f);changed.current?.(f)}).catch(e=>setError(String(e.message||e)));
-  request<{content_type:string;parent_media_id:number|null}[]>(`/api/v1/inspections/${inspectionId}/media`).then(m=>setPhotoCount(m.filter(x=>x.parent_media_id==null&&x.content_type.startsWith('image/')).length)).catch(()=>{})};
- useEffect(()=>{setFiles([]);setError('');setNote('');},[inspectionId]);
+ const shownId=useRef(inspectionId);shownId.current=inspectionId;const here=()=>shownId.current===inspectionId;  // an answer for the inspection before must not show up here
+ const load=()=>{if(!inspectionId)return;request<PointCloudFile[]>(`/api/v1/inspections/${inspectionId}/pointclouds`).then(f=>{if(here()){setFiles(f);changed.current?.(f)}}).catch(e=>{if(here())setError(String(e.message||e))});
+  request<{content_type:string;parent_media_id:number|null}[]>(`/api/v1/inspections/${inspectionId}/media`).then(m=>{if(here())setPhotoCount(m.filter(x=>x.parent_media_id==null&&x.content_type.startsWith('image/')).length)}).catch(()=>{})};
+ useEffect(()=>{setFiles([]);setPhotoCount(0);changed.current?.([]);setError('');setNote('');},[inspectionId]);
  useEffect(()=>{load()},[inspectionId,uploading]);
  const preparing=files.some(f=>f.copc_status==='queued'||f.copc_status==='converting');
  useEffect(()=>{if(!preparing)return;const t=setInterval(load,10000);return()=>clearInterval(t)},[preparing,inspectionId]);  // conversion runs on the GPU worker

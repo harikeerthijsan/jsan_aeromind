@@ -81,3 +81,6 @@
 .up-progress-foot .up-row{align-items:center}
 .up-msg .text-btn{white-space:nowrap}
 @media(max-width:900px){.up-pill span{display:none}}
+.up-files-place{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:6px;background:#eaf3fb;color:#1769aa;font-size:11.5px;font-weight:600}
+.up-files-head small{margin-left:auto;text-align:right}
+.up-files-none{padding:10px 12px;font-size:12.5px;color:#2b465b}.up-files-none span{margin-left:6px;color:#1769aa;font-weight:600}.up-files-none small{display:block;margin-top:3px;color:#7b8d9b}
