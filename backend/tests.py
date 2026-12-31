@@ -653,7 +653,8 @@ def test_densify_endpoint(monkeypatch):
         assert client.post(f"/api/v1/models/{m['id']}/densify").status_code==409  # already dense
         assert client.post('/api/v1/models/999999/densify').status_code==404
 
-def test_registration_boxes_from_synthetic_colmap(monkeypatch,tmp_path):
+@pytest.mark.parametrize('video',[False,True])
+def test_registration_boxes_from_synthetic_colmap(monkeypatch,tmp_path,video):
     np=pytest.importorskip('numpy')
     from types import SimpleNamespace as NS
     from app import registration as reg
@@ -686,6 +687,10 @@ def test_registration_boxes_from_synthetic_colmap(monkeypatch,tmp_path):
     (txt/'points3D.txt').write_text('\n'.join(f'{i} {p[0]} {p[1]} {p[2]} 128 128 128 0.5' for i,p in pts)+'\n')
     def fake_convert(model_dir):yield txt
     monkeypatch.setattr(reg,'_convert_model',fake_convert)
+    if video:  # the same pictures, taken as frames from a video
+        p=txt/'images.txt';p.write_text(__import__('re').sub(r'photos/0*(\d)\.jpg',lambda m:f'clip/{int(m[1])*30:06d}.jpg',p.read_text()))
+        for i,m in enumerate(media):m.parent_media_id=7;m.frame_index=i*30
+        media.append(NS(id=7,parent_media_id=None,content_type='video/mp4',filename='clip.mp4',storage_key='a/videos/clip.mp4',frame_index=None))
     out=reg.build_candidates(tmp_path,np.eye(4).tolist(),media,dets)
     assert len(out)==2 and {c['class_name'] for c in out}=={'sector_antenna'}
     for c in out:
@@ -3286,3 +3291,63 @@ def test_a_tower_without_location_is_placed_from_its_photos():
         row = next(s for s in c.get('/api/v1/overview').json()['sites'] if s['id'] == sid); assert row['latitude'] == r.json()['latitude']
         for code, photos in (('LFP-2', []), ('LFP-3', [_gps_jpeg(None)]), ('LFP-4', [_gps_jpeg(10, 70), _gps_jpeg(20, 77)])):
             sid, place = tower(code, photos); assert place().status_code == 422 and c.get('/api/v1/sites').json() and next(s for s in c.get('/api/v1/sites').json() if s['id'] == sid)['latitude'] is None
+
+def test_a_3d_build_uses_the_chosen_media_source(monkeypatch):
+    np = pytest.importorskip('numpy')
+    from app import main, reconstruct as rc
+    from app.database import SessionLocal
+    from app.models import Media
+    monkeypatch.setattr(rc, 'status', lambda: 'ready'); monkeypatch.setattr(rc, 'MAX_IMAGES', 30); got = {}
+    def fake_run(work, photos, videos, dense, progress):
+        got.update(photos=len(photos), videos=len(videos)); (work / 'web').mkdir(parents=True); rc.write_ply(work / 'web' / 'points.ply', np.zeros((3, 3), np.float32)); (work / 'web' / 'cameras.json').write_text('[]')
+        return {'registered_images': 3, 'images_total': 3, 'sparse_points': 10, 'models_found': 1, 'dense': dense, 'seconds': 1, 'files': {'web_points': 'web/points.ply'}}
+    monkeypatch.setattr(rc, 'run', fake_run)
+    with TestClient(app) as c:
+        i = c.post('/api/v1/inspections', json={'site_id': 1, 'label': 'Source'}).json()['id']; url = f'/api/v1/inspections/{i}'
+        def add(n, kind, ext):
+            with SessionLocal() as db:
+                for k in range(n):
+                    key = f'src-{i}-{k}.{ext}'; (main.ROOT / key).write_bytes(b'x'); db.add(Media(inspection_id=i, filename=f'{k:03d}.{ext}', storage_key=key, content_type=kind, sha256='0', size_bytes=1))
+                db.commit()
+        plan = lambda: c.get(url + '/reconstruction-plan').json()
+        def build(**p):
+            got.clear(); r = c.post(url + '/reconstruct', params=p); assert r.status_code == 202, r.text
+            return c.get(url + '/models').json()[0]['quality']['media'], (got['photos'], got['videos']), r.json()['detail']
+        assert plan()['recommended'] is None and c.post(url + '/reconstruct').status_code == 409
+        add(5, 'image/jpeg', 'jpg'); assert plan()['recommended'] == 'images' and c.post(url + '/reconstruct', params={'source': 'videos'}).status_code == 409
+        add(1, 'video/mp4', 'mp4'); p = plan(); assert p['recommended'] == 'videos' and 'only 5 photos' in p['reason'] and all(o['available'] for o in p['options'].values()) and 'Run AI detection' in p['options']['videos']['note']
+        m, used, detail = build(); assert m == {'source': 'videos', 'auto': True, 'photos': 0, 'photos_total': 5, 'videos': 1} and used == (0, 1)
+        m, used, _ = build(source='images'); assert m['source'] == 'images' and not m['auto'] and used == (5, 0)
+        assert build(source='both')[1] == (5, 1)
+        add(35, 'image/jpeg', 'jpeg'); p = plan(); assert p['recommended'] == 'images' and p['options']['images']['summary'].startswith('30 of 40')
+        m, used, _ = build(source='images', auto=True); assert m['auto'] and used == (30, 0)
+        assert build(source='both')[1] == (20, 1)  # room left for the video's frames
+        assert c.post(url + '/reconstruct', params={'source': 'lidar'}).status_code == 422 and c.get('/api/v1/inspections/999999/reconstruction-plan').status_code == 404
+        # a dense model made from it says the same; a failed build too
+        monkeypatch.setattr(rc, 'densify', lambda src, work, progress, q: fake_run(work, [], [], True, progress)); sid = next(x for x in c.get(url + '/models').json() if x['quality']['media']['source'] == 'videos')['id']
+        assert c.post(f'/api/v1/models/{sid}/densify').status_code == 202 and c.get(url + '/models').json()[0]['quality']['media']['source'] == 'videos'
+        monkeypatch.setattr(rc, 'run', lambda *a, **k: (_ for _ in ()).throw(rc.Failed('no overlap'))); c.post(url + '/reconstruct', params={'source': 'videos'}); q = c.get(url + '/models').json()[0]['quality']; assert q['error'] and q['media']['source'] == 'videos'
+
+def test_a_video_build_contains_the_frames_detection_looked_at(tmp_path):
+    cv2 = pytest.importorskip('cv2'); np = pytest.importorskip('numpy')
+    from types import SimpleNamespace as NS
+    from app import frames, reconstruct as rc
+    v = tmp_path / 'abc_DJI.mp4'; w = cv2.VideoWriter(str(v), cv2.VideoWriter_fourcc(*'mp4v'), 30, (160, 120)); rng = np.random.default_rng(0)
+    for i in range(200): w.write(cv2.GaussianBlur(rng.integers(0, 255, (120, 160, 3), np.uint8), (5, 5), 1 + i % 4))
+    w.release()
+    seen = frames.extract(v, tmp_path / 'seen', telemetry=[]); numbers = {f[0] for f in seen}
+    media = [NS(id=1, parent_media_id=None, content_type='video/mp4', filename='DJI.mp4', storage_key='x/videos/abc_DJI.mp4', frame_index=None)] \
+          + [NS(id=10 + k, parent_media_id=1, content_type='image/jpeg', filename='f', storage_key=f'x/{f[0]}.jpg', frame_index=f[0]) for k, f in enumerate(seen)]
+    names = rc.image_names(media, by_frame_number=True); assert rc.image_names(media)[10] == 'frames/10.jpg'
+    for k, review in enumerate((None, {str(v): [f[:3] for f in seen]})):  # detection runs after the build, or ran before it
+        work = tmp_path / f'w{k}'; work.mkdir(); img, n = rc.prepare_images(work, [], [v], work / 'log', review)
+        files = sorted(p.relative_to(img).as_posix() for p in img.rglob('*.jpg')); assert len(files) == n == 20  # still one per 10 frames
+        assert len(numbers) == 7 and {names[m.id] for m in media[1:]} <= set(files) and not (work / 'review_frames').exists()
+        for f in seen: assert np.array_equal(cv2.imread(str(img / rc.frame_name(v, f[0]))), cv2.imread(str(f[2])))  # the very same picture
+        gaps = np.diff([int(f[-10:-4]) for f in files]); assert gaps.max() <= 30
+    # a small budget is shared between the videos, and still holds frames detection looked at
+    old, rc.MAX_IMAGES = rc.MAX_IMAGES, 8
+    try:
+        v2 = tmp_path / 'second.mp4'; v2.write_bytes(v.read_bytes()); work = tmp_path / 'w9'; work.mkdir(); img, n = rc.prepare_images(work, [], [v, v2], work / 'log')
+        assert n == 8 and {p.parent.name: len(list(p.parent.iterdir())) for p in img.rglob('*.jpg')} == {'abc_DJI': 4, 'second': 4} and all(int(p.stem) in numbers for p in img.rglob('*.jpg'))
+    finally: rc.MAX_IMAGES = old

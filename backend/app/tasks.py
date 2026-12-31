@@ -117,7 +117,10 @@ def reconstruct_model(payload, progress):
                     need_disk(sum(sizes) + (6 if payload['dense'] else 2) * 1024 ** 3, f"for {len(sizes)} photo(s)/video(s) and COLMAP's working files")
                     progress('downloading', 1, f"Fetching {len(payload['photos']) + len(payload['videos'])} file(s) from storage")
                 photos = fetch_all(payload['photos']); videos = [storage.fetch(ROOT / k) for k in payload['videos']]
-                r = reconstruct.run(work, photos, videos, payload['dense'], progress)
+                review = {}  # frames AI detection already took from the videos: the build uses the same ones
+                for k, v in zip(payload['videos'], videos):
+                    if fr := (payload.get('frames') or {}).get(k): review[str(v)] = [(f['index'], f['time'] or 0.0, p) for f, p in zip(fr, fetch_all([f['key'] for f in fr]))]
+                r = reconstruct.run(work, photos, videos, payload['dense'], progress, **({'review': review} if review else {}))
             src_scale = (payload.get('source') or {}).get('quality', {}).get('scale')
             if src_scale: r['scale'] = src_scale  # a dense model keeps its sparse model's viewer frame, so the same scale
             else:

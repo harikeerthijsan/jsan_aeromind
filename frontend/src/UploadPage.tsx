@@ -87,9 +87,9 @@ export default function UploadPage({site,inspections,go,onChanged,focusId,onFocu
     <div className="up-actions">
      <div className="up-action"><Cpu size={20}/><div><b>AI detection</b><small>Runs the YOLO model on photos and video frames not processed yet.</small></div>
       <button className="btn primary" disabled={!inspection||!top.length||uploading||busy==='detect'} onClick={runDetection}>{busy==='detect'?'Starting…':'Run detection'}</button></div>
-     <div className="up-action"><Box size={20}/><div><b>3D model</b><small>{cloudFiles.length?`From the uploaded point cloud${photos>=3?`; the ${photos} photos are aligned to it for the 3D boxes`:''}.`:'From the photos (COLMAP): sparse in minutes, dense + mesh in up to an hour.'}</small></div>
+     <div className="up-action"><Box size={20}/><div><b>3D model</b><small>{cloudFiles.length?`From the uploaded point cloud${photos>=3?`; the ${photos} photos are aligned to it for the 3D boxes`:''}.`:`${photos&&videos?'From the photos or the videos: chosen automatically, or by you, on the next page':videos?'From the video':'From the photos'} (COLMAP). Sparse in minutes, dense + mesh in up to an hour.`}</small></div>
       {cloudFiles.length?<button className="btn primary" disabled={uploading||busy==='cloud'} onClick={buildCloud}>{busy==='cloud'?'Starting…':'Build from point cloud'}</button>
-       :<button className="btn outline" disabled={!inspection||photos+videos<1} onClick={()=>go('reconstruction')}>Build from photos <ArrowRight size={14}/></button>}</div>
+       :<button className="btn outline" disabled={!inspection||photos+videos<1} onClick={()=>go('reconstruction')}>{photos&&videos?'Choose and build':videos?'Build from video':'Build from photos'} <ArrowRight size={14}/></button>}</div>
     </div>
    </Step>
    {msg&&<div className={'up-msg '+msg.kind}>{msg.kind==='ok'?<CheckCircle2 size={16}/>:<AlertTriangle size={16}/>}<span>{msg.text}</span>{msg.action&&<button className="text-btn" onClick={()=>go(msg.action!.page)}>{msg.action.label} <ArrowRight size={13}/></button>}<button className="up-msg-x" onClick={()=>setMsg(null)} aria-label="Dismiss"><X size={14}/></button></div>}

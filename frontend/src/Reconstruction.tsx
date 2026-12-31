@@ -7,12 +7,18 @@ import ViewToolbar,{ColourMode,ViewMode} from './ViewToolbar';
 import * as THREE from 'three';import {PLYLoader} from 'three/examples/jsm/loaders/PLYLoader.js';
 import {Box,Play,AlertTriangle,Download,Camera,Image as ImageIcon,Film,CheckCircle2,Layers,Maximize,Minimize,X} from 'lucide-react';
 import {API,request,Inspection,Job,Media,RegistrationCandidate,StructureView,CadScene,getAuthToken} from './api';import {toast} from './toast';
-import {fetchChunked} from './chunked';
+import {fetchChunked} from './chunked';import {uploads} from './uploads';
 
 // 3D models built by COLMAP photogrammetry (backend app/reconstruct.py)
 type ReconInfo={status:string;colmap:string|null;colmap_path_env:string|null;video_stride:number;max_images:number;dense_max_size:number};
+/** What a 3D build can use, worked out by the API (main.py _media_plan). */
+type Source='images'|'videos'|'both';
+type Plan={photos:number;videos:number;recommended:Source|null;reason:string;options:Record<Source,{available:boolean;photos:number;videos:number;summary:string|null;note:string|null}>};
+type BuiltFrom={source:Source;auto:boolean;photos:number;photos_total:number;videos:number};
+const SOURCE:Record<Source,string>={images:'Images',videos:'Videos',both:'Images and videos'};
+const builtFrom=(m:BuiltFrom)=>[m.photos?`${m.photos}${m.photos<m.photos_total?` of ${m.photos_total}`:''} photos`:'',m.videos?`${m.videos} video${m.videos===1?'':'s'}`:''].filter(Boolean).join(' + ');
 export type Model3D={id:number;inspection_id:number;job_id:number;status:string;dense:boolean;created_at:string|null;urls:Record<string,string>;
- quality:{registered_images?:number;images_total?:number;sparse_points?:number;dense_points?:number;mesh_faces?:number;mean_reprojection_error_px?:number|null;mean_track_length?:number|null;models_found?:number;seconds?:number;error?:string;source_model?:number;scale?:ModelScale|null;
+ quality:{registered_images?:number;images_total?:number;sparse_points?:number;dense_points?:number;mesh_faces?:number;mean_reprojection_error_px?:number|null;mean_track_length?:number|null;models_found?:number;seconds?:number;error?:string;source_model?:number;media?:BuiltFrom;scale?:ModelScale|null;
   source?:'pointcloud'|string;pointcloud?:{files:string[];points_total:number;points_used:number;crs:string|null;units:string;cropped_to_flight:boolean;alignment?:{gps_residual_m:number;vertical_shift_m:number;icp_rms_m:number|null;inliers_pct:number};
    videos?:{video:string;frames:number;frames_placed?:number;note?:string;lens?:{focal_35mm:number;measured:boolean;gps_offset_m?:number[]}}[]};boxes_available?:boolean;boxes_note?:string;warning?:string;
   view?:{position:[number,number,number];target:[number,number,number]}}};  // point cloud models: start from the side with the clearest view of the structure
@@ -278,19 +284,23 @@ export function ModelView({model,mode,pointSize,showCams,markers=[],selectedMark
 export default function Reconstruction({inspections,jobs,onChanged}:{inspections:Inspection[];jobs:Job[];onChanged:()=>void}){
  const [inspectionId,setInspectionId]=useState<number|null>(null),[info,setInfo]=useState<ReconInfo|null>(null),[models,setModels]=useState<Model3D[]>([]),[media,setMedia]=useState<Media[]>([]);
  const [selected,setSelected]=useState<number|null>(null),[dense,setDense]=useState(false),[mode,setMode]=useState<'points'|'mesh'>('points'),[pointSize,setPointSize]=useState(.035),[showCams,setShowCams]=useState(false),[error,setError]=useState(''),[full,setFull]=useState(false);
+ const [plan,setPlan]=useState<Plan|null>(null),[choice,setChoice]=useState<'auto'|Source>('auto'),[uploaded,setUploaded]=useState(0);
  const shell=useRef<HTMLDivElement>(null);
  const inspection=inspections.find(i=>i.id===inspectionId)||inspections[0];
  const recJobs=jobs.filter(j=>j.inspection_id===inspection?.id&&j.kind==='reconstruction'),active=recJobs.find(running);
  useEffect(()=>{request<ReconInfo>('/api/v1/reconstruction').then(setInfo).catch(()=>setInfo(null))},[]);
  useEffect(()=>{if(!inspection)return;let live=true;
-  Promise.all([request<Model3D[]>(`/api/v1/inspections/${inspection.id}/models`),request<Media[]>(`/api/v1/inspections/${inspection.id}/media`)]).then(([m,me])=>{if(live){setModels(m);setMedia(me)}}).catch(e=>live&&setError(String(e)));return()=>{live=false}},
-  [inspection?.id,recJobs.map(j=>j.id+j.status).join()]);
+  Promise.all([request<Model3D[]>(`/api/v1/inspections/${inspection.id}/models`),request<Media[]>(`/api/v1/inspections/${inspection.id}/media`),request<Plan>(`/api/v1/inspections/${inspection.id}/reconstruction-plan`)]).then(([m,me,p])=>{if(live){setModels(m);setMedia(me);setPlan(p)}}).catch(e=>live&&setError(String(e)));return()=>{live=false}},
+  [inspection?.id,recJobs.map(j=>j.id+j.status).join(),uploaded]);
+ useEffect(()=>uploads.onFinished(()=>setUploaded(n=>n+1)),[]);  // a background upload can add photos or videos while this page is open
+ useEffect(()=>{setPlan(null);setChoice('auto')},[inspection?.id]);
  useEffect(()=>{const h=()=>setFull(!!document.fullscreenElement);document.addEventListener('fullscreenchange',h);return()=>document.removeEventListener('fullscreenchange',h)},[]);
  const done=models.filter(m=>m.status==='completed'),model=models.find(m=>m.id===selected&&m.status==='completed')||done[0],q=model?.quality||{};
  const photos=media.filter(m=>m.parent_media_id==null&&m.content_type.startsWith('image/')).length,videos=media.filter(m=>m.content_type.startsWith('video/')).length;
  async function densify(m:Model3D){setError('');try{await request(`/api/v1/models/${m.id}/densify`,{method:'POST'});toast.success('Dense model build started');onChanged()}catch(e){setError(String(e));toast.error('Dense build could not start',e)}}
- async function build(){if(!inspection)return;setError('');try{await request(`/api/v1/inspections/${inspection.id}/reconstruct?dense=${dense}`,{method:'POST'});toast.success('3D reconstruction started',dense?'Dense + mesh':'Sparse');onChanged()}catch(e){setError(String(e));toast.error('3D reconstruction could not start',e)}}
- const ready=info?.status==='ready',enough=photos>=3||videos>0;
+ const source=choice==='auto'?plan?.recommended??null:choice,option=source&&plan?.options[source].available?plan.options[source]:null;  // what the build will use
+ async function build(){if(!inspection||!source||!option)return;setError('');try{await request(`/api/v1/inspections/${inspection.id}/reconstruct?dense=${dense}&source=${source}&auto=${choice==='auto'}`,{method:'POST'});toast.success('3D reconstruction started',`${dense?'Dense + mesh':'Sparse'} from ${option.summary}`);onChanged()}catch(e){setError(String(e));toast.error('3D reconstruction could not start',e)}}
+ const ready=info?.status==='ready';
  const placed=q.registered_images!=null&&q.images_total?q.registered_images/q.images_total:null;
  return <div className="viewer-shell recon-shell" ref={shell}>
   <div className="viewer-left"><h3>Inspection</h3>
@@ -300,17 +310,23 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
     :<>COLMAP wasn't found. Unzip the COLMAP Windows CUDA build to <code>{'D:\\tools\\colmap'}</code> (found automatically) or set <b>COLMAP_PATH</b> in <b>backend/.env</b> (not frontend/.env), then restart the backend.</>}</span></div>}
    {!info&&<div className="notice"><AlertTriangle size={16}/><span>Can't reach the backend to check COLMAP. Is it running?</span></div>}
    {ready&&<small className="muted recon-colmap" title={info?.colmap||''}>COLMAP: {info?.colmap}</small>}
+   {plan&&<><h4>Build from</h4>
+    <div role="radiogroup" aria-label="Build from">
+    <label className={'recon-opt'+(choice==='auto'?' on':'')}><input type="radio" name="recon-source" checked={choice==='auto'} onChange={()=>setChoice('auto')}/><span><b>Automatic{plan.recommended?`: ${SOURCE[plan.recommended].toLowerCase()}`:''}</b><small>{plan.recommended?`Because ${plan.reason}.`:`${plan.reason}. A drone orbit around the tower works best.`}</small></span></label>
+    {plan.photos>0&&plan.videos>0&&(['images','videos','both'] as Source[]).map(k=>{const o=plan.options[k];return <label key={k} className={'recon-opt'+(choice===k?' on':'')+(o.available?'':' off')}><input type="radio" name="recon-source" checked={choice===k} disabled={!o.available} onChange={()=>setChoice(k)}/><span><b>{SOURCE[k]}</b><small>{o.available?`${o.summary}.`:''} {o.note?`${o.note}.`:''}</small></span></label>})}
+    </div></>}
    <h4>Quality</h4>
    <label className={'recon-opt'+(!dense?' on':'')}><input type="radio" checked={!dense} onChange={()=>setDense(false)}/><span><b>Sparse</b><small>Camera positions and a point cloud. Minutes.</small></span></label>
    <label className={'recon-opt'+(dense?' on':'')}><input type="radio" checked={dense} onChange={()=>setDense(true)}/><span><b>Dense + mesh</b><small>Detailed points and a surface mesh on the GPU. Can take 10–60 min.</small></span></label>
-   <button className="btn primary wide" onClick={build} disabled={!ready||!enough||!!active}><Play size={15}/>{active?`Building… ${active.progress}%`:'Build 3D model'}</button>
-   {!enough&&<small className="muted">Needs at least 3 overlapping photos or a video. A drone orbit around the tower works best.</small>}
+   {source&&option&&!active&&<div className="recon-using" role="status">{source==='videos'?<Film size={16}/>:<ImageIcon size={16}/>}<div><small>Media source for this build</small><b>{SOURCE[source]}{choice==='auto'?' (automatic)':''}</b><span>{option.summary}
+     {source==='images'&&plan!.videos>0?`. The ${plan!.videos===1?'video is':`${plan!.videos} videos are`} not used`:source==='videos'&&plan!.photos>0?`. The ${plan!.photos===1?'photo is':`${plan!.photos} photos are`} not used`:''}.</span></div></div>}
+   <button className="btn primary wide" onClick={build} disabled={!ready||!option||!!active}><Play size={15}/>{active?`Building… ${active.progress}%`:source&&option?`Build from ${SOURCE[source].toLowerCase()}`:'Build 3D model'}</button>
    {active&&<div className="det-job"><span className="badge neutral">{active.stage.replaceAll('_',' ')}</span><small>{active.detail}</small><div className="qc-bar"><div style={{width:`${active.progress}%`}}/></div></div>}
    {error&&<div className="det-job"><small className="det-error">{error}</small></div>}
    <h4>Models ({models.length})</h4>
    {models.map(m=><button key={m.id} className={'tree-asset '+(model?.id===m.id?'chosen':'')} disabled={m.status!=='completed'} onClick={()=>setSelected(m.id)} title={m.quality.error||''}>
     {m.status==='completed'?<CheckCircle2 size={15} className="ok"/>:m.status==='failed'?<AlertTriangle size={15}/>:<Box size={15}/>}
-    <div><b>#{m.id} · {m.quality.source==='pointcloud'?'point cloud':m.dense?'dense':'sparse'}{m.quality.source_model?` (from #${m.quality.source_model})`:''}</b><small>{m.status==='completed'?(m.quality.source==='pointcloud'?`${fmt(m.quality.dense_points)} pts · ${m.quality.registered_images?`${m.quality.registered_images} photos aligned`:'no photos aligned'}`:`${m.quality.registered_images}/${m.quality.images_total} images · ${fmt(m.dense?m.quality.dense_points:m.quality.sparse_points)} pts`):m.status==='failed'?(m.quality.error||'failed').slice(0,60):m.status}</small></div></button>)}
+    <div><b>#{m.id} · {m.quality.source==='pointcloud'?'point cloud':m.dense?'dense':'sparse'}{m.quality.source_model?` (from #${m.quality.source_model})`:''}</b><small>{m.status==='completed'?(m.quality.source==='pointcloud'?`${fmt(m.quality.dense_points)} pts · ${m.quality.registered_images?`${m.quality.registered_images} photos aligned`:'no photos aligned'}`:`${m.quality.registered_images}/${m.quality.images_total} images · ${fmt(m.dense?m.quality.dense_points:m.quality.sparse_points)} pts${m.quality.media?` · from ${builtFrom(m.quality.media)}`:''}`):m.status==='failed'?(m.quality.error||'failed').slice(0,60):m.status}</small></div></button>)}
    {!models.length&&<p className="muted">No 3D models yet for this inspection.</p>}
    <h4>Point cloud</h4>
    <PointCloudPanel siteId={inspection?.site_id??0} compact inspectionId={inspection?.id??null} inspectionLabel={inspection?.label} onBuilt={onChanged}/>
@@ -329,6 +345,7 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
     {model&&<div className="ann-hint">Drag to orbit · right-drag to pan · wheel to zoom · camera button = show positions · click a yellow point = source image</div>}</div></div>
   <div className="viewer-right"><div className="panel-head"><h2>Model quality</h2>{model&&(q.source==='pointcloud'&&!q.registered_images?<span className="badge neutral">Point cloud</span>:<span className={'badge '+(placed!=null&&placed>=.8?'good':placed!=null&&placed>=.5?'fair':'poor')}>{placed!=null?`${Math.round(placed*100)}% placed`:'—'}</span>)}</div>
    {model?<>
+    {q.media&&<div className="info"><small>Built from</small><b>{builtFrom(q.media)}{q.media.auto?' (automatic)':''}</b></div>}
     <div className="info"><small>Images placed</small><b>{q.registered_images} / {q.images_total}</b></div>
     <div className="info"><small>Sparse points</small><b>{fmt(q.sparse_points)}</b></div>
     {model.dense&&<><div className="info"><small>Dense points</small><b>{fmt(q.dense_points)}</b></div><div className="info"><small>Mesh faces</small><b>{fmt(q.mesh_faces)}</b></div></>}
@@ -350,7 +367,7 @@ export default function Reconstruction({inspections,jobs,onChanged}:{inspections
      <small className="muted">{active?'Another build is running.':'Detailed points and a surface mesh from this sparse model. Roughly 15–40 min for 100 images.'}</small></div>}
     <h4 className="det-sub">Downloads</h4>
     <div className="recon-downloads">{[['dense_ply','Dense point cloud (PLY)'],['mesh_ply','Mesh (PLY)'],['sparse_ply','Sparse point cloud (PLY)'],['log','COLMAP log']].filter(([k])=>model.urls[k]).map(([k,l])=><a key={k} className="text-btn" href={API+model.urls[k]} download><Download size={13}/>{l}</a>)}</div>
-    {q.source!=='pointcloud'&&<div className="notice"><AlertTriangle size={16}/>Built from photos{q.scale?`, scaled from the drone's GPS (1 unit = ${q.scale.m_per_unit.toFixed(3)} m)`:' alone, so it has no real-world scale yet'}. Error under ~1 px and most images placed means a reliable model.</div>}
+    {q.source!=='pointcloud'&&<div className="notice"><AlertTriangle size={16}/>Built from {q.media?SOURCE[q.media.source].toLowerCase():'photos'}{q.scale?`, scaled from the drone's GPS (1 unit = ${q.scale.m_per_unit.toFixed(3)} m)`:' alone, so it has no real-world scale yet'}. Error under ~1 px and most images placed means a reliable model.</div>}
    </>:<p className="muted">Quality figures appear once a model is built. Tips: fly an orbit around the tower at 2–3 heights with 70–80% overlap between shots; avoid motion blur.</p>}
    {models.find(m=>m.status==='failed'&&m.id===models[0]?.id)&&<div className="notice"><AlertTriangle size={16}/><span>Latest build failed: {models[0].quality.error} {models[0].urls.log&&<a className="text-btn" href={API+models[0].urls.log}>log</a>}</span></div>}
   </div></div>;

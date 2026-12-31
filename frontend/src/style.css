@@ -204,6 +204,7 @@
 .recon-inputs{display:flex;gap:12px;margin:12px 0 4px;font-size:11px;color:#536b81}
 .recon-inputs span{display:inline-flex;align-items:center;gap:5px}
 .recon-opt{display:flex;gap:8px;align-items:flex-start;padding:9px;border:1px solid #e1e8ef;border-radius:8px;margin-bottom:6px;cursor:pointer;font-size:11px}
+.recon-opt.off{opacity:.55;cursor:default}.recon-using{display:flex;gap:10px;margin:10px 0;padding:10px 11px;border:1px solid #bcd8ec;border-radius:8px;background:#eef6fd;color:#1769aa;font-size:11.5px}.recon-using svg{flex:none;margin-top:2px}.recon-using small,.recon-using b,.recon-using span{display:block;line-height:1.45}.recon-using small{color:#5f7287}.recon-using b{color:#172c46;font-size:12.5px}.recon-using span{color:#30405a}
 .recon-opt.on{border-color:#1769aa;background:#f3f8fd}
 .recon-opt input{margin-top:2px;accent-color:#1769aa}
 .recon-opt b{display:block}.recon-opt small{display:block;color:#7a8ea3;margin-top:2px;line-height:1.4}

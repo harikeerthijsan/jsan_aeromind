@@ -42,7 +42,7 @@ def load(model_id: int, work: Path, dense: Path, quality: dict, photos: list):
     M = np.asarray(quality.get('transform') or np.eye(4), float); s = float(np.linalg.norm(M[:3, 0]))
     mpu = (quality.get('scale') or {}).get('m_per_unit')
     sample = P[::max(1, len(P) // 200000)].astype(np.float64) @ M[:3, :3].T + M[:3, 3]  # viewer frame (+Y up), for the ground level
-    names = reconstruct.image_names(photos)
+    names = reconstruct.image_names(photos, by_frame_number=quality.get('camera_source') != 'metadata')
     model = {'P': P, 'M': M, 's': s, 'mpu': float(mpu) if mpu else None, 'ground': float(np.percentile(sample[:, 1], 1)),
              'poses': poses, 'cams': cams, 'names': names, 'photos': {m.id: m for m in photos}}
     with _lock:

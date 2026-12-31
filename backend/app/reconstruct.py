@@ -31,18 +31,28 @@ def status():
     if not exe: return 'not_found'
     return 'ready' if Path(exe).is_file() or shutil.which(exe) else 'missing'  # missing = COLMAP_PATH points nowhere
 
-def image_names(media):
-    """Each image's name in a model built from Media rows (id, parent_media_id, content_type, filename, storage_key):
-    photos/00000.jpg ... for photos in file-name (capture) order, frames/<media id>.jpg for frames taken from a video."""
+def frame_name(video_key, frame_index):
+    """A video frame's image name in a COLMAP build (prepare_images): <video file's stem>/<frame number>.jpg."""
+    return f'{Path(video_key).stem}/{int(frame_index):06d}.jpg'
+
+def image_names(media, by_frame_number=False):
+    """Each image's name in a model built from Media rows (id, parent_media_id, content_type, filename, storage_key, frame_index):
+    photos/00000.jpg ... for photos in file-name (capture) order, and for frames taken from a video frames/<media id>.jpg
+    (point cloud models) or, by_frame_number, their frame_name (COLMAP models)."""
     photos = sorted([m for m in media if m.parent_media_id is None and m.content_type.startswith('image/')], key=lambda m: (m.filename.lower(), m.id))
     names = {m.id: f'photos/{i:05d}{Path(m.storage_key).suffix.lower()}' for i, m in enumerate(photos)}
-    names.update({m.id: f'frames/{m.id}.jpg' for m in media if m.parent_media_id is not None and m.content_type.startswith('image/')})
+    frames = [m for m in media if m.parent_media_id is not None and m.content_type.startswith('image/')]
+    if by_frame_number:
+        video = {m.id: m.storage_key for m in media if m.parent_media_id is None}
+        names.update({m.id: frame_name(video[m.parent_media_id], m.frame_index) for m in frames if m.parent_media_id in video and m.frame_index is not None})
+    else: names.update({m.id: f'frames/{m.id}.jpg' for m in frames})
     return names
 
 def info():
     from . import video_meta
     return {'status': status(), 'colmap': colmap_exe() or None, 'colmap_path_env': os.getenv('COLMAP_PATH') or None, 'video_stride': VIDEO_STRIDE,
-            'max_images': MAX_IMAGES, 'dense_max_size': DENSE_SIZE, 'video_telemetry': video_meta.status()}
+            'max_images': MAX_IMAGES, 'dense_max_size': DENSE_SIZE, 'video_telemetry': video_meta.status(),
+            'video_boxes': True}  # builds contain the frames AI detection looks at, so its boxes can be placed (prepare_images)
 
 # ---------- PLY (binary little-endian or ascii) ----------
 _T = {'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1', 'short': 'i2', 'int16': 'i2', 'ushort': 'u2', 'uint16': 'u2',
@@ -149,20 +159,41 @@ def _link_or_copy(src, dst):
     try: os.link(src, dst)
     except OSError: shutil.copy2(src, dst)
 
-def prepare_images(work, photos, videos, log):
+def _add_review_frames(folder, taken, review):
+    """Put the frames AI detection looks at (review: [(frame number, seconds, path)]) among a video's frames for the build
+    (taken: [(frame number, seconds, path)]), each in place of the nearest one: the build stays as large, in order and as
+    evenly spread, and every detected box belongs to a picture of the model. Returns the video's frames, in order."""
+    if len(review) > len(taken): review = [review[i * len(review) // len(taken)] for i in range(len(taken))] if taken else []
+    left = {t[0]: t for t in taken}; out = []
+    for r in review:
+        if r[0] in left: out.append(left.pop(r[0]))  # the same frame number is the same picture
+    for idx, sec, src in (r for r in review if r[0] not in {o[0] for o in out}):
+        old = left.pop(min(left, key=lambda i: abs(i - idx))); Path(old[2]).unlink()
+        dst = Path(folder) / f'{idx:06d}.jpg'; _link_or_copy(src, dst); out.append((idx, sec, dst))
+    return sorted(out + list(left.values()))
+
+def prepare_images(work, photos, videos, log, review=None):
     """images/photos/* and images/<video>/* - one camera per folder, so photos and each video get their own intrinsics.
     The video frames' drone positions (from the video's telemetry) go to positions.json, keyed like the model's image
-    names, so the model is scaled from them as from photo GPS (tasks.scale_of)."""
+    names, so the model is scaled from them as from photo GPS (tasks.scale_of).
+    review: per video, the frames AI detection already took from it ([(frame number, seconds, path)]); a video without them
+    gets the same ones here (frames.extract always picks the same), so boxes detected later fit too."""
     from . import frames, video_meta
     img = work / 'images'; n = 0; positions = {}
     if photos:
         (img / 'photos').mkdir(parents=True, exist_ok=True)
         for i, p in enumerate(photos[:MAX_IMAGES]): _link_or_copy(p, img / 'photos' / f'{i:05d}{Path(p).suffix.lower()}'); n += 1
-    for v in videos:
-        if n >= MAX_IMAGES: break
-        tele = video_meta.read(v)
-        out = frames.extract(v, img / Path(v).stem, stride=VIDEO_STRIDE, max_frames=MAX_IMAGES - n, telemetry=tele); n += len(out)
-        for _, sec, p, _, _ in out:
+    for k, v in enumerate(videos):
+        room = (MAX_IMAGES - n) // (len(videos) - k)  # every video gets its share
+        if room < 1: continue
+        tele = video_meta.read(v); folder = img / Path(v).stem; scratch = work / 'review_frames'
+        out = [f[:3] for f in frames.extract(v, folder, stride=VIDEO_STRIDE, max_frames=room, telemetry=tele)]
+        try:
+            looked_at = (review or {}).get(str(v)) or [f[:3] for f in frames.extract(v, scratch, telemetry=[])]
+            out = _add_review_frames(folder, out, looked_at)
+        finally: shutil.rmtree(scratch, ignore_errors=True)
+        n += len(out)
+        for _, sec, p in out:
             if (pos := video_meta.position(video_meta.at(tele, sec))): positions[p.relative_to(img).as_posix()] = pos
         c = video_meta.coverage(tele)
         with open(log, 'a') as lf: lf.write(f'{Path(v).name}: {len(out)} frames (sharpest of every {VIDEO_STRIDE}); telemetry: '
@@ -196,9 +227,9 @@ def cleanup(work):
     for p in (work / 'database.db', work / 'database.db-shm', work / 'database.db-wal'): p.unlink(missing_ok=True)
     for d in (work / 'sparse_txt', work / 'dense' / 'stereo', work / 'dense' / 'images'): shutil.rmtree(d, ignore_errors=True)
 
-def sparse_stage(work, photos, videos, progress, log):
+def sparse_stage(work, photos, videos, progress, log, review=None):
     progress('preparing', 2, 'Collecting photos and video frames')
-    img, n = prepare_images(work, photos, videos, log)
+    img, n = prepare_images(work, photos, videos, log, review)
     if n < 3: raise Failed(f'Need at least 3 overlapping images, found {n}')
     db = work / 'database.db'
     progress('features', 8, f'Finding features in {n} images')
@@ -251,11 +282,11 @@ def export_web(work, M, cloud, mesh, cams, max_points=None):
                                                     'dir': (np.array(c['dir']) @ M[:3, :3].T / np.linalg.norm(M[:3, 0])).round(4).tolist()} for c in cams]))
     return {'web_points': 'web/points.ply', 'web_cameras': 'web/cameras.json', **({'web_mesh': 'web/mesh.ply'} if mesh is not None else {})}, int(min(len(cloud['points']), max_points))
 
-def run(work, photos, videos, dense, progress):
+def run(work, photos, videos, dense, progress, review=None):
     """Full pipeline in `work`. progress(stage, percent, detail). Returns a result dict (files are relative to work)."""
     work = Path(work); work.mkdir(parents=True, exist_ok=True); log = work / 'colmap.log'; t0 = time.time()
     try:
-        stats, img, best, cams, sparse = sparse_stage(work, photos, videos, progress, log)
+        stats, img, best, cams, sparse = sparse_stage(work, photos, videos, progress, log, review)
         files = {'sparse_ply': 'sparse.ply', 'log': 'colmap.log'}; cloud, mesh = sparse, None; result = {**stats, 'dense': False}
         if dense:
             cloud, mesh, extra, f = dense_stage(work, img, best, progress, log); result.update(extra); files.update(f)

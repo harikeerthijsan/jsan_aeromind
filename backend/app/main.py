@@ -11,6 +11,7 @@ from fastapi.encoders import jsonable_encoder
 from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from typing import Literal
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.exc import IntegrityError
@@ -1396,11 +1397,11 @@ def site_inventory(site_id:int,inspection_id:int|None=None,db:Session=Depends(ge
         'images_total':len(images),'images_approved':sum(i['status']=='approved' for i in images),'items':sum(len(i['items']) for i in images),
         'items_with_defects':issues,'grades':dict(grades),'manufacturers':dict(makers.most_common()),'defect_types':dict(defect_types.most_common()),'verified':dict(verified),
         'by_class':sorted(({**c,'manufacturers':dict(c['manufacturers'].most_common()),'grades':dict(c['grades'])} for c in by_class.values()),key=lambda c:-c['count'])}})
-def _flight_photos(photos):
+def _flight_photos(photos,limit=None):
     """At most RECON_MAX_IMAGES photos, spread evenly over the whole flight (file-name order = capture order), so a long
     flight is not cut to its first part. Stored as the build job's media_ids, which every later step (build, scale,
     registration) reads back through _photo_keys."""
-    ordered=sorted(photos,key=lambda m:(m.filename.lower(),m.id));n=reconstruct.MAX_IMAGES
+    ordered=sorted(photos,key=lambda m:(m.filename.lower(),m.id));n=limit or reconstruct.MAX_IMAGES
     return ordered if len(ordered)<=n else [ordered[round(i*(len(ordered)-1)/(n-1))] for i in range(n)]
 def _photo_keys(items):
     """Photos of a build in the order the build used them (reconstruct.prepare_images names them photos/00000 ... by this order)."""
@@ -1530,13 +1531,14 @@ def _photo_model(db,model_id):
     m=db.get(Model3D,model_id)
     if not m or m.status!='completed' or m.job_id is None:raise HTTPException(404,'Completed 3D model not found')
     q=m.quality or {};job=db.get(Job,m.job_id);built=set(job.media_ids or []) if job else set()
-    items=db.scalars(select(Media).where(Media.inspection_id==m.inspection_id)).all()  # photos, and frames of the build's videos (point cloud models place both)
-    photos=sorted([x for x in items if x.content_type.startswith('image/') and (not built or (x.parent_media_id or x.id) in built) and (x.parent_media_id is None or q.get('source')=='pointcloud')],
+    items=db.scalars(select(Media).where(Media.inspection_id==m.inspection_id)).all()  # photos, and frames of the build's videos
+    photos=sorted([x for x in items if x.content_type.startswith('image/') and (not built or (x.parent_media_id or x.id) in built)],
                   key=lambda x:(x.parent_media_id is not None,x.filename.lower(),x.id))
     work=reconstruct.RECON_DIR/(q.get('source_model_dir') or f'{m.inspection_id}_{m.job_id}')
     dense=reconstruct.RECON_DIR/f'{m.inspection_id}_{m.job_id}'/((q.get('files') or {}).get('dense_ply') or 'dense/fused.ply')
+    photos+=[x for x in items if x.content_type.startswith('video/') and x.id in built]  # a frame's name in the model comes from its video's
     from types import SimpleNamespace
-    photos=[SimpleNamespace(id=x.id,filename=x.filename,storage_key=x.storage_key,parent_media_id=x.parent_media_id,content_type=x.content_type) for x in photos];q=dict(q)
+    photos=[SimpleNamespace(id=x.id,frame_index=x.frame_index,filename=x.filename,storage_key=x.storage_key,parent_media_id=x.parent_media_id,content_type=x.content_type) for x in photos];q=dict(q)
     m=SimpleNamespace(id=m.id,inspection_id=m.inspection_id);db.close()  # the connection goes back to the pool before the slow part
     try:
         if model_id not in photoview._models:
@@ -1952,7 +1954,7 @@ def _register_prepare(db,model_id):
     return {'work':quality.get('source_model_dir') or f'{inspection.id}_{model.job_id}','transform':transform,'reviewed':sorted(set(reviewed)),
             'metadata_cameras':quality.get('camera_source')=='metadata',
             'dense':f'{inspection.id}_{model.job_id}/'+(quality.get('files') or {}).get('dense_ply','dense/fused.ply'),
-            'media':[{k:getattr(m,k) for k in ('id','parent_media_id','content_type','filename','storage_key')} for m in media],
+            'media':[{k:getattr(m,k) for k in ('id','parent_media_id','content_type','filename','storage_key','frame_index')} for m in media],
             'detections':[{k:getattr(d,k) for k in ('id','media_id','class_name','confidence','x1','y1','x2','y2','image_width','image_height')} for d in detections]}
 def _register_apply(db,candidates,model_id):
     model=db.get(Model3D,model_id);inspection=db.get(Inspection,model.inspection_id)
@@ -1961,23 +1963,58 @@ def _register_apply(db,candidates,model_id):
     return {'model_id':model.id,'status':'needs_review','candidate_count':len(rows),'candidates':jsonable_encoder([to_dict(x) for x in rows]),
             'reconciliation':reconciliation,'warning':'Geometry-derived review candidates; approve verified boxes before promoting them to canonical assets.'}
 gpu.register('register_assets',prepare=_register_prepare,apply=_register_apply,lane='quick')
+# What a 3D model is built from: the photos, the videos (their frames) or both. app/reconstruct.py takes at most
+# MAX_IMAGES pictures, photos first, so with "both" some of them are kept for the videos.
+AUTO_MIN_PHOTOS=20  # fewer photos than this rarely go all the way round a tower: a video, when there is one, covers it better
+def _framed(db,videos):return db.scalar(select(func.count(func.distinct(Media.parent_media_id))).where(Media.parent_media_id.in_([v.id for v in videos]))) if videos else 0
+def _build_media(db,inspection_id,media_ids=None):
+    q=select(Media).where(Media.inspection_id==inspection_id,Media.parent_media_id.is_(None))
+    items=db.scalars(q if not media_ids else q.where(Media.id.in_(media_ids))).all()
+    return [m for m in items if m.content_type.startswith('image/')],[m for m in items if m.content_type.startswith('video/')]
+def _media_text(source,used,total,videos):
+    p=f"{used} of {total} photos spread over the flight" if used<total else f"{used} photo{'' if used==1 else 's'}"
+    v=f"{videos} video{'' if videos==1 else 's'}"
+    return {'images':p,'videos':v,'both':f'{p} and {v}'}[source]
+def _media_plan(photos,videos,framed=0):
+    """The choices for a 3D build of these uploads, what each would use, and the one the app recommends with its reason.
+    framed: how many of the videos AI detection has looked at (their frames exist)."""
+    boxes=None if framed>=len(videos) else 'Run AI detection on the video too, and its detected equipment is placed in 3D'
+    if not reconstruction_info().get('video_boxes'):boxes='Equipment boxes from video need the latest version on the GPU PC: update it and restart the worker'
+    n,v,top=len(photos),len(videos),reconstruct.MAX_IMAGES
+    few='Needs at least 3 overlapping photos' if n else 'No photos uploaded'
+    use=min(n,top);mixed=min(n,max(3,top*2//3))
+    options={'images':{'available':n>=3,'photos':use,'videos':0,'summary':_media_text('images',use,n,0) if n>=3 else None,'note':None if n>=3 else few},
+             'videos':{'available':v>0,'photos':0,'videos':v,'summary':_media_text('videos',0,0,v)+f', as up to {top} still frames' if v else None,'note':boxes if v else 'No videos uploaded'},
+             'both':{'available':n>0 and v>0,'photos':mixed,'videos':v,'summary':_media_text('both',mixed,n,v)+f', up to {top} pictures in all' if n and v else None,
+                     'note':'Works only where photos and video show the same parts; otherwise the larger group is used' if n and v else 'Needs photos and a video'}}
+    if n>=AUTO_MIN_PHOTOS or (n>=3 and not v):pick,why='images',f'{n} photos are enough, and they are sharper than video frames' if v else 'only photos are uploaded'
+    elif v:pick,why='videos',f"only {n} photo{'' if n==1 else 's'}: the video covers more of the tower" if n else 'only video is uploaded'
+    else:pick,why=None,'Needs at least 3 overlapping photos or a video'
+    return {'photos':n,'videos':v,'recommended':pick,'reason':why,'options':options}
+@app.get('/api/v1/inspections/{inspection_id}/reconstruction-plan')
+def reconstruction_plan(inspection_id:int,db:Session=Depends(get_db)):
+    """What a 3D build would use, before it is started: photos, videos or both, and the automatic choice."""
+    if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
+    photos,videos=_build_media(db,inspection_id);return _media_plan(photos,videos,_framed(db,videos))
 @app.post('/api/v1/inspections/{inspection_id}/reconstruct',status_code=202)
-def start_reconstruction(inspection_id:int,request:Request,background:BackgroundTasks,dense:bool=False,media_ids:list[int]|None=Query(None),db:Session=Depends(get_db)):
-    """Build a 3D model from the inspection's photos and videos (COLMAP). dense=true adds a detailed point cloud and mesh (much slower)."""
+def start_reconstruction(inspection_id:int,request:Request,background:BackgroundTasks,dense:bool=False,source:Literal['images','videos','both']|None=None,auto:bool=False,media_ids:list[int]|None=Query(None),db:Session=Depends(get_db)):
+    """Build a 3D model from the inspection's photos, videos or both (COLMAP). Without a source the recommended one is used
+    (_media_plan); auto only records that a person left the choice to the app. dense=true adds a detailed point cloud and mesh (much slower)."""
     if not db.get(Inspection,inspection_id):raise HTTPException(404,'Inspection not found')
     if (s:=colmap_state())!='ready':
         if s=='worker_offline':raise HTTPException(503,'The GPU worker is offline: start backend/run-worker.ps1 on the GPU machine')
         exe=reconstruction_info().get('colmap')
         raise HTTPException(503,f'COLMAP_PATH points to {exe}, which does not exist' if s=='missing' else 'COLMAP not found: unzip the COLMAP Windows CUDA build to D:/tools/colmap or set COLMAP_PATH in backend/.env, then restart the backend')
-    q=select(Media).where(Media.inspection_id==inspection_id,Media.parent_media_id.is_(None))
-    items=db.scalars(q if not media_ids else q.where(Media.id.in_(media_ids))).all()
-    photos=[m for m in items if m.content_type.startswith('image/')];videos=[m for m in items if m.content_type.startswith('video/')]
-    if len(photos)<3 and not videos:raise HTTPException(409,'Need at least 3 overlapping photos or a video')
-    use=_flight_photos(photos)
-    job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in use+videos],
-            detail=f'Queued 3D reconstruction ({"dense" if dense else "sparse"}) · '
-                   +(f'{len(use)} of {len(photos)} photos spread over the flight' if len(use)<len(photos) else f'{len(photos)} photo(s)')+f', {len(videos)} video(s)')
-    start_run(db,request,job,f'3D model ({"dense" if dense else "sparse"})',f'{len(use)} photo(s), {len(videos)} video(s)');m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=dense,status='queued',quality={});db.add(m3);db.commit()
+    photos,videos=_build_media(db,inspection_id,media_ids);plan=_media_plan(photos,videos,_framed(db,videos))
+    if source is None:source,auto=plan['recommended'],True
+    if source is None:raise HTTPException(409,'Need at least 3 overlapping photos or a video')
+    if not plan['options'][source]['available']:raise HTTPException(409,plan['options'][source]['note'])
+    use=_flight_photos(photos,plan['options'][source]['photos']) if source!='videos' else [];clips=videos if source!='images' else []
+    what=_media_text(source,len(use),len(photos),len(clips));picked=' (chosen automatically)' if auto else ''
+    job=Job(inspection_id=inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=[m.id for m in use+clips],
+            detail=f'Queued 3D reconstruction ({"dense" if dense else "sparse"}) from {what}{picked}')
+    start_run(db,request,job,f'3D model ({"dense" if dense else "sparse"})',f'from {what}{picked}')
+    m3=Model3D(inspection_id=inspection_id,job_id=job.id,dense=dense,status='queued',quality={'media':{'source':source,'auto':auto,'photos':len(use),'photos_total':len(photos),'videos':len(clips)}});db.add(m3);db.commit()
     gpu.start(background,'run_reconstruction',job_id=job.id,model_id=m3.id,dense=dense);return to_dict(job)|{'model_id':m3.id}
 @app.post('/api/v1/models/{model_id}/densify',status_code=202)
 def densify_model(model_id:int,request:Request,background:BackgroundTasks,db:Session=Depends(get_db)):
@@ -1989,21 +2026,28 @@ def densify_model(model_id:int,request:Request,background:BackgroundTasks,db:Ses
     old=db.get(Job,src.job_id)
     job=Job(inspection_id=src.inspection_id,kind='reconstruction',status='queued',stage='reconstruction',media_ids=old.media_ids if old else [],
             detail=f'Queued dense model from sparse model #{src.id}')
-    start_run(db,request,job,'3D model (dense)',f'from sparse model #{src.id}');m3=Model3D(inspection_id=src.inspection_id,job_id=job.id,dense=True,status='queued',quality={'source_model':src.id});db.add(m3);db.commit()
+    start_run(db,request,job,'3D model (dense)',f'from sparse model #{src.id}');m3=Model3D(inspection_id=src.inspection_id,job_id=job.id,dense=True,status='queued',quality={'source_model':src.id,**_built_from(src)});db.add(m3);db.commit()
     gpu.start(background,'run_reconstruction',job_id=job.id,model_id=m3.id,dense=True,source_model_id=src.id);return to_dict(job)|{'model_id':m3.id}
+def _built_from(m):return {'media':m.quality['media']} if (m.quality or {}).get('media') else {}
 # 3D job: prepare (file list or source build) -> tasks.reconstruct_model on the GPU -> apply (model row)
 def _recon_prepare(db,job_id,model_id,dense,source_model_id=None):
     job,m3=db.get(Job,job_id),db.get(Model3D,model_id);job.status=m3.status='running';db.commit()
     items=db.scalars(select(Media).where(Media.id.in_(job.media_ids or []))).all()
     order=lambda m:(m.filename.lower(),m.id)  # capture order (DJI_0001 ...) helps sequential matching
     src=db.get(Model3D,source_model_id) if source_model_id else None
-    return {'work':f'{job.inspection_id}_{job.id}','dense':dense,'scale_photos':_photo_keys(items),
+    frames={}  # the frames AI detection took from each video: the build uses them too, so detected boxes can be placed in 3D
+    if not src:
+        for m in items:
+            kids=db.scalars(select(Media).where(Media.parent_media_id==m.id,Media.frame_index.is_not(None)).order_by(Media.frame_index)).all() if m.content_type.startswith('video/') else []
+            if kids:frames[m.storage_key]=[{'key':k.storage_key,'index':k.frame_index,'time':k.frame_time} for k in kids]
+    return {'work':f'{job.inspection_id}_{job.id}','dense':dense,'frames':frames,'scale_photos':_photo_keys(items),
             'photos':[m.storage_key for m in sorted(items,key=order) if m.content_type.startswith('image/')] if not src else [],
             'videos':[m.storage_key for m in sorted(items,key=order) if m.content_type.startswith('video/')] if not src else [],
             'source':{'dir':f'{src.inspection_id}_{src.job_id}','quality':src.quality or {}} if src else None}
 def _recon_apply(db,r,job_id,model_id,dense,source_model_id=None):
     job,m3=db.get(Job,job_id),db.get(Model3D,model_id)
     if source_model_id:r={**r,'source_model':source_model_id}
+    r={**r,**_built_from(m3)}
     m3.quality=r;m3.status='completed';m3.url=f'/recon/{job.inspection_id}_{job.id}/'+r['files']['web_points']
     job.status='completed';job.progress=100;job.stage='done'
     job.detail=(f"3D model{' (dense from model #'+str(source_model_id)+')' if source_model_id else ''}: {r['registered_images']}/{r['images_total']} images placed · {r['sparse_points']:,} sparse points"
@@ -2011,7 +2055,7 @@ def _recon_apply(db,r,job_id,model_id,dense,source_model_id=None):
     db.commit();auto_boxes(db,m3);return {'model_id':m3.id,'status':m3.status}
 def _recon_fail(db,error,job_id,model_id,dense,source_model_id=None):
     db.rollback();job,m3=db.get(Job,job_id),db.get(Model3D,model_id);job.status=m3.status='failed'
-    m3.quality={'error':str(error['detail'])[:500],'files':{'log':'colmap.log'},**({'source_model':source_model_id} if source_model_id else {})}
+    m3.quality={'error':str(error['detail'])[:500],'files':{'log':'colmap.log'},**({'source_model':source_model_id} if source_model_id else {}),**_built_from(m3)}
     job.detail=f"3D reconstruction failed: {error['detail']}"[:2000];db.commit()
 gpu.register('run_reconstruction',prepare=_recon_prepare,apply=_recon_apply,fail=_recon_fail,progress=_job_progress)
 def run_reconstruction(job_id:int,model_id:int,dense:bool,source_model_id:int|None=None):
